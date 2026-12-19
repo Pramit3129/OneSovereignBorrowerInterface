@@ -3,7 +3,10 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { type MockUser, firstName, useSession } from "@/lib/mock-auth";
-import { BROKER, type Reply, STARTERS, replyTo, thinkingTime, tokenize } from "@/lib/mock-ai";
+import { COMPANY, STARTERS } from "@/lib/sova/broker";
+import { type ClientMemory, EMPTY_LEAD, EMPTY_MEMORY, type LeadState } from "@/lib/sova/lead";
+import { type ChatRequest, type TranscriptMessage, readEvents } from "@/lib/sova/protocol";
+import { LINES, progress } from "@/lib/sova/script";
 
 import { AccountMenu } from "../account-menu";
 import { AiFace, type FaceMood, type Gaze } from "../ai-face";
@@ -12,16 +15,20 @@ import { Reveal } from "../motion";
 import { useToast } from "../toast-provider";
 import { Composer } from "./chat-composer";
 import { ChatSidebar, ComposeIcon, MOD_KEY } from "./chat-sidebar";
-import { type ChatMessage, Thread } from "./chat-thread";
+import { type ChatMessage, type MessagePart, Thread, textOf } from "./chat-thread";
 
 /*
- * The borrower's home: a chat with Sova. Everything is mocked in the browser (lib/mock-ai.ts):
- * replies are canned, "thinking" is a timer, and chats are kept per user in localStorage.
+ * The client's home: a chat with Sova, Freedom Capital's inquiry assistant (an AI agent behind
+ * /api/chat, following the inquiry script in lib/sova/script.ts). Each answer streams in as text and
+ * tool calls. Kept per account in localStorage:
+ * - each chat, with its lead state: the facts Sova collected and where the script stands;
+ * - Sova's memory of the client across chats (contact details, earlier inquiries).
  */
 
-type Chat = { id: string; title: string; createdAt: number; updatedAt: number; messages: ChatMessage[] };
+type Chat = { id: string; title: string; createdAt: number; updatedAt: number; messages: ChatMessage[]; lead: LeadState };
 
-type Stream = { chatId: string; messageId: string; full: string; tokens: string[]; index: number; timer: number };
+// The answer being streamed. stop() keeps what has arrived so far.
+type Run = { chatId: string; messageId: string; abort: AbortController; stop: () => void };
 
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
 const RAIL_KEY = "os.mock.sidebar";
@@ -40,20 +47,67 @@ function titleFrom(text: string) {
   return line.length > 42 ? line.slice(0, 40).trimEnd() + "…" : line;
 }
 
-// A reload mid-answer finishes the answer rather than leaving it half typed.
+// A reload mid-answer keeps what had arrived, marked as stopped. Chats from before the script
+// start with an empty lead.
 function loadChats(key: string): Chat[] {
   try {
     const parsed = JSON.parse(localStorage.getItem(key) ?? "[]");
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((chat: Chat) => ({
-      ...chat,
-      messages: chat.messages.map((message) =>
-        message.status === "thinking" || message.status === "streaming" ? { ...message, text: message.full ?? message.text, status: "done" as const } : message,
-      ),
-    }));
+    return parsed.map((chat: Chat) => {
+      const scripted = Boolean(chat.lead?.facts);
+      return {
+        ...chat,
+        lead: scripted ? { ...EMPTY_LEAD, ...chat.lead, facts: { ...EMPTY_LEAD.facts, ...chat.lead.facts } } : EMPTY_LEAD,
+        messages: chat.messages.map((message) => ({
+          ...message,
+          // Before the script, tool calls had other shapes: keep just the words.
+          parts: scripted ? message.parts : message.parts?.filter((part) => part.kind === "text"),
+          status: message.status === "thinking" || message.status === "streaming" ? ("stopped" as const) : message.status,
+        })),
+      };
+    });
   } catch {
     return [];
   }
+}
+
+function loadMemory(key: string): ClientMemory {
+  try {
+    return { ...EMPTY_MEMORY, ...JSON.parse(localStorage.getItem(key) ?? "{}") };
+  } catch {
+    return EMPTY_MEMORY;
+  }
+}
+
+// What Sova keeps about the client once a chat moves on: the latest contact details, how they
+// heard about us, and a line for each inquiry.
+function remember(memory: ClientMemory, chatId: string, at: number, lead: LeadState): ClientMemory {
+  const { facts } = lead;
+  const inquiries = memory.inquiries.filter((inquiry) => inquiry.chatId !== chatId);
+  if (facts.transactionType || facts.situation) {
+    inquiries.push({
+      chatId,
+      at,
+      transactionType: facts.transactionType,
+      location: [facts.propertyCity, facts.propertyProvince].filter(Boolean).join(", ") || null,
+      outcome: lead.assessment?.outcome ?? null,
+      handedOff: Boolean(lead.handoff),
+    });
+  }
+  return {
+    fullName: facts.fullName ?? memory.fullName,
+    phone: facts.phone ?? memory.phone,
+    email: facts.email ?? memory.email,
+    referralSource: facts.referralSource ?? memory.referralSource,
+    inquiries: inquiries.slice(-20),
+  };
+}
+
+// The conversation as the agent reads it. The lead state travels alongside as the record of facts.
+function transcript(messages: ChatMessage[]): TranscriptMessage[] {
+  return messages
+    .filter((message) => message.role === "user" || (message.status !== "error" && message.text))
+    .map((message) => ({ role: message.role, content: message.text }));
 }
 
 function greeting() {
@@ -85,8 +139,11 @@ function ChatWorkspace({ user }: { user: MockUser }) {
   const [railSettled, setRailSettled] = useState(true);
   const [away, setAway] = useState(false);
   const [hello] = useState(greeting);
+  const memoryKey = "os.memory." + user.id;
+  const [memory, setMemory] = useState<ClientMemory>(() => loadMemory(memoryKey));
+  const memoryRef = useRef(memory);
 
-  const stream = useRef<Stream | null>(null);
+  const running = useRef<Run | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const smoothNext = useRef(false);
@@ -104,7 +161,13 @@ function ChatWorkspace({ user }: { user: MockUser }) {
     localStorage.setItem(storageKey, JSON.stringify(chats));
   }, [chats, storageKey]);
 
-  useEffect(() => () => clearTimeout(stream.current?.timer), []);
+  useEffect(() => {
+    memoryRef.current = memory;
+    localStorage.setItem(memoryKey, JSON.stringify(memory));
+  }, [memory, memoryKey]);
+
+  // Leaving the page stops the answer (and the model) rather than streaming into nothing.
+  useEffect(() => () => running.current?.abort.abort(), []);
 
   const updateMessage = useCallback((chatId: string, messageId: string, patch: Partial<ChatMessage>) => {
     setChats((current) =>
@@ -116,83 +179,145 @@ function ChatWorkspace({ user }: { user: MockUser }) {
     );
   }, []);
 
-  // ---------- The mock answer: think, then stream one to three words at a time ----------
+  const updateLead = useCallback((chatId: string, at: number, lead: LeadState) => {
+    setChats((current) => current.map((chat) => (chat.id === chatId ? { ...chat, lead } : chat)));
+    setMemory((current) => remember(current, chatId, at, lead));
+  }, []);
 
-  function finishNow() {
-    const current = stream.current;
-    if (!current) return;
-    clearTimeout(current.timer);
-    stream.current = null;
-    updateMessage(current.chatId, current.messageId, { text: current.full, status: "done" });
-  }
+  // ---------- The answer: stream Sova's run from /api/chat ----------
 
-  function answer(chatId: string, messageId: string, reply: Reply) {
-    const run: Stream = { chatId, messageId, full: reply.text, tokens: tokenize(reply.text), index: 0, timer: 0 };
-    stream.current = run;
-    function step() {
-      if (stream.current !== run) return;
-      run.index = Math.min(run.tokens.length, run.index + 1 + Math.floor(Math.random() * 3));
-      const finished = run.index >= run.tokens.length;
-      updateMessage(chatId, messageId, { text: run.tokens.slice(0, run.index).join(""), status: finished ? "done" : "streaming" });
-      if (finished) stream.current = null;
-      else run.timer = window.setTimeout(step, 18 + Math.random() * 34);
+  // Text deltas pile up in `parts` and reach React once a frame; tool events land at once.
+  async function answer(chatId: string, messageId: string, history: ChatMessage[], lead: LeadState, startedAt: number) {
+    running.current?.stop();
+    const parts: MessagePart[] = [];
+    let suggestions: string[] | undefined;
+    let frame = 0;
+
+    function commit(status: ChatMessage["status"], extra: Partial<ChatMessage> = {}) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      const snapshot = parts.map((part) => ({ ...part }));
+      updateMessage(chatId, messageId, { parts: snapshot, text: textOf(snapshot), suggestions, status, ...extra });
     }
-    run.timer = window.setTimeout(step, thinkingTime(reply));
+    function schedule() {
+      if (!frame) frame = requestAnimationFrame(() => commit("streaming"));
+    }
+
+    const run: Run = {
+      chatId,
+      messageId,
+      abort: new AbortController(),
+      stop() {
+        if (running.current === run) running.current = null;
+        run.abort.abort();
+        commit("stopped");
+      },
+    };
+    running.current = run;
+
+    // Memory of the other chats: this one travels as its own lead state.
+    const known = memoryRef.current;
+    const request: ChatRequest = {
+      messages: transcript(history),
+      lead,
+      memory: { ...known, inquiries: known.inquiries.filter((inquiry) => inquiry.chatId !== chatId) },
+      borrower: { firstName: name, fullName: user.name, email: user.email },
+    };
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+        signal: run.abort.signal,
+      });
+      if (!response.ok || !response.body) {
+        const detail = await response.json().catch(() => null);
+        throw new Error(detail?.error ?? "Sova couldn't answer just now. Please try again.");
+      }
+      for await (const event of readEvents(response.body)) {
+        if (running.current !== run) return;
+        if (event.type === "text") {
+          const last = parts[parts.length - 1];
+          if (last?.kind === "text") last.text += event.delta;
+          else parts.push({ kind: "text", text: event.delta });
+          schedule();
+        } else if (event.type === "replace_text") {
+          const last = parts[parts.length - 1];
+          if (last?.kind === "text") last.text = event.text;
+          else parts.push({ kind: "text", text: event.text });
+          commit("streaming");
+        } else if (event.type === "tool_start") {
+          parts.push({ kind: "tool", id: event.id, name: event.name, status: "running" });
+          commit("streaming");
+        } else if (event.type === "tool_result") {
+          const done = { kind: "tool", id: event.id, name: event.name, status: "done", output: event.output } as MessagePart;
+          const index = parts.findIndex((part) => part.kind === "tool" && part.id === event.id);
+          if (index === -1) parts.push(done);
+          else parts[index] = done;
+          commit("streaming");
+        } else if (event.type === "state") {
+          updateLead(chatId, startedAt, event.lead);
+        } else if (event.type === "suggestions") {
+          suggestions = event.options;
+        } else if (event.type === "error") {
+          throw new Error(event.message);
+        }
+      }
+      if (running.current === run) commit("done");
+    } catch (error) {
+      if (run.abort.signal.aborted || running.current !== run) return;
+      commit("error", { error: error instanceof Error ? error.message : "Sova couldn't answer just now. Please try again." });
+    } finally {
+      if (running.current === run) running.current = null;
+    }
   }
 
   function send(raw: string) {
     const text = raw.trim();
     if (!text) return;
-    finishNow();
-    const reply = replyTo(text, { firstName: name });
+    running.current?.stop();
     const now = clock();
     const question: ChatMessage = { id: uid(), role: "user", text, at: now };
-    const response: ChatMessage = {
-      id: uid(),
-      role: "assistant",
-      text: "",
-      full: reply.text,
-      card: reply.card,
-      suggestions: reply.suggestions,
-      status: "thinking",
-      at: now,
-    };
+    const response: ChatMessage = { id: uid(), role: "assistant", text: "", parts: [], status: "thinking", at: now };
 
     let chatId = active?.id;
-    if (!chatId) {
+    let history: ChatMessage[];
+    let lead: LeadState;
+    let startedAt = now;
+    if (!active || !chatId) {
       chatId = uid();
-      const chat: Chat = { id: chatId, title: titleFrom(text), createdAt: now, updatedAt: now, messages: [question, response] };
+      history = [question];
+      // Already known from an earlier chat, so the script doesn't ask it again.
+      lead = { ...EMPTY_LEAD, facts: { ...EMPTY_LEAD.facts, referralSource: memoryRef.current.referralSource } };
+      const chat: Chat = { id: chatId, title: titleFrom(text), createdAt: now, updatedAt: now, messages: [question, response], lead };
       flipFrom.current = heroForm.current?.getBoundingClientRect() ?? null;
       setChats((current) => [chat, ...current]);
       setActiveId(chatId);
     } else {
       const id = chatId;
+      history = [...active.messages, question];
+      lead = active.lead;
+      startedAt = active.createdAt;
       setChats((current) => current.map((chat) => (chat.id === id ? { ...chat, updatedAt: now, messages: [...chat.messages, question, response] } : chat)));
     }
     setDraft("");
     pinned.current = true;
     smoothNext.current = true;
-    answer(chatId, response.id, reply);
+    void answer(chatId, response.id, history, lead, startedAt);
   }
 
   function stop() {
-    const current = stream.current;
-    if (!current) return;
-    clearTimeout(current.timer);
-    stream.current = null;
-    updateMessage(current.chatId, current.messageId, { status: "stopped" });
+    running.current?.stop();
   }
 
   function regenerate(messageId: string) {
     if (!active) return;
     const index = active.messages.findIndex((message) => message.id === messageId);
-    const question = active.messages.slice(0, index).reverse().find((message) => message.role === "user");
-    if (!question) return;
-    finishNow();
-    const reply = replyTo(question.text, { firstName: name });
-    updateMessage(active.id, messageId, { text: "", full: reply.text, card: reply.card, suggestions: reply.suggestions, status: "thinking", feedback: undefined });
+    if (index < 1 || active.messages[index - 1].role !== "user") return;
+    running.current?.stop();
+    updateMessage(active.id, messageId, { text: "", parts: [], suggestions: undefined, status: "thinking", error: undefined, feedback: undefined });
     pinned.current = true;
-    answer(active.id, messageId, reply);
+    void answer(active.id, messageId, active.messages.slice(0, index), active.lead, active.createdAt);
   }
 
   function openChat(id: string | null) {
@@ -204,8 +329,10 @@ function ChatWorkspace({ user }: { user: MockUser }) {
   }
 
   function deleteChat(id: string) {
-    if (stream.current?.chatId === id) stop();
+    if (running.current?.chatId === id) stop();
     setChats((current) => current.filter((chat) => chat.id !== id));
+    // Forget the inquiry, but keep the contact details Sova knows.
+    setMemory((current) => ({ ...current, inquiries: current.inquiries.filter((inquiry) => inquiry.chatId !== id) }));
     if (activeId === id) setActiveId(null);
     toast.showSuccess("Chat deleted.");
   }
@@ -288,6 +415,7 @@ function ChatWorkspace({ user }: { user: MockUser }) {
 
   const latest = [...(active?.messages ?? [])].reverse().find((message) => message.role === "assistant");
   const headerMood: FaceMood = latest?.status === "thinking" ? "thinking" : latest?.status === "streaming" ? "talking" : "idle";
+  const lead = active ? progress(active.lead) : null;
 
   const sidebar = (
     <ChatSidebar
@@ -341,6 +469,14 @@ function ChatWorkspace({ user }: { user: MockUser }) {
             </div>
           )}
           <div className="ml-auto flex shrink-0 items-center gap-2">
+            {lead && lead.done > 0 && (
+              <span className="context-chip hidden sm:inline-flex" title="How far along your inquiry is" role="status">
+                <span className="h-1.5 w-12 overflow-hidden rounded-full bg-[var(--color-sand)]" aria-hidden="true">
+                  <span className="meter block h-full rounded-full bg-[#1f1e1d]" style={{ transform: `scaleX(${lead.finished ? 1 : lead.done / lead.total})`, transformOrigin: "left" }} />
+                </span>
+                {lead.finished ? "Inquiry complete" : `${lead.done} of ${lead.total}`}
+              </span>
+            )}
             {active && (
               <button type="button" onClick={() => openChat(null)} className="btn btn-ghost gap-1.5 text-[13px]">
                 <ComposeIcon />
@@ -371,7 +507,7 @@ function ChatWorkspace({ user }: { user: MockUser }) {
                   ))}
                 </h1>
                 <p className="lede rise-in mt-3 max-w-md" style={{ animationDelay: "260ms" }}>
-                  I&apos;m Sova, your mortgage assistant. Ask about your budget, documents, rates, or where your application stands.
+                  {LINES.greeting}
                 </p>
               </div>
 
@@ -405,7 +541,7 @@ function ChatWorkspace({ user }: { user: MockUser }) {
                 </div>
               </Reveal>
 
-              <p className="mt-8 text-center text-xs text-[var(--color-faint)]">Sova is a preview with sample answers. Check important decisions with your broker.</p>
+              <p className="mt-8 text-center text-xs text-[var(--color-faint)]">Sova is an AI assistant for {COMPANY.name} and can make mistakes.</p>
             </div>
           )}
         </div>
@@ -428,7 +564,7 @@ function ChatWorkspace({ user }: { user: MockUser }) {
                 busy={busy}
               />
               <p className="mt-2 text-center text-[11.5px] text-[var(--color-faint)]">
-                Sample answers in this preview. Check important decisions with {BROKER.firstName}.
+                Sova is an AI assistant for {COMPANY.name}. A specialist reviews every file.
               </p>
             </div>
           </div>

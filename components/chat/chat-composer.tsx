@@ -2,7 +2,7 @@
 
 import { useId, useLayoutEffect } from "react";
 
-import { BROKER } from "@/lib/mock-ai";
+import { COMPANY } from "@/lib/sova/broker";
 
 const MAX_HEIGHT = 220;
 
@@ -84,12 +84,12 @@ export function Composer({
       />
       <div className="flex items-center justify-between gap-3 px-2.5 pb-2.5">
         {/* What Sova answers from (mock): the borrower's own file with their broker. */}
-        <span className="context-chip" title="Sova answers with your mortgage file in mind">
+        <span className="context-chip" title={`Sova answers for ${COMPANY.name}`}>
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
             <path d="M4 1.8h5.5L12.5 5v9.2H4z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
             <path d="M9.5 1.8V5h3" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
           </svg>
-          <span className="truncate">Your file · {BROKER.firm}</span>
+          <span className="truncate">{COMPANY.name}</span>
         </span>
         <button
           type="submit"
