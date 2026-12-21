@@ -1,11 +1,15 @@
 import { type AgentInputItem, assistant, run, user } from "@openai/agents";
 import { z } from "zod";
 
-import { FACT_NAMES, LeadFactsSchema, type SovaContext, sovaOn } from "@/lib/sova/agent";
+import { type Account, FACT_NAMES, LeadFactsSchema, type SovaContext, sovaOn } from "@/lib/sova/agent";
+import { backendFetch } from "@/lib/backend";
 import { PRICES, SOVA_MODEL, costOf } from "@/lib/sova/model";
 import type { LeadState } from "@/lib/sova/lead";
-import { type StreamEvent, TOOL_NAMES, type ToolName } from "@/lib/sova/protocol";
+import type { StreamEvent, ToolName } from "@/lib/sova/protocol";
+import { TOOL_NAMES } from "@/lib/sova/protocol";
 import { SCRIPTED_QUESTIONS, isQuestion, plainAnswer, plan, settle, without } from "@/lib/sova/script";
+import { syncCase } from "@/lib/sova/case-sync";
+import { readToken } from "@/lib/session-cookie";
 
 /*
  * POST /api/chat: runs Sova (lib/sova/agent.ts) on the conversation and streams the run back as
@@ -28,6 +32,7 @@ const RequestSchema = z.object({
     handoff: z
       .object({ route: z.enum(["specialist", "conventional"]), assignee: z.string().max(40), at: z.number(), sent: z.literal(false) })
       .nullable(),
+    caseId: z.string().uuid().nullable().default(null),
   }),
   memory: z.object({
     fullName: z.string().max(120).nullable(),
@@ -47,8 +52,22 @@ const RequestSchema = z.object({
       )
       .max(50),
   }),
-  borrower: z.object({ firstName: z.string().min(1).max(60), fullName: z.string().min(1).max(120), email: z.string().max(120) }),
+  conversationId: z.string().min(1).max(100),
 });
+
+const SIGN_IN_RESPONSE = { error: "Sign in to chat.", code: "unauthorized" };
+
+// The signed-in borrower, read from the backend with their cookie. Null when not signed in.
+async function readAccount(token: string): Promise<Account | null> {
+  try {
+    const response = await backendFetch("/auth/borrower/me", { token });
+    if (!response.ok) return null;
+    const me = await response.json();
+    return { firstName: me.firstName, fullName: me.firstName + " " + me.lastName, email: me.email, phone: me.phone, username: me.username };
+  } catch {
+    return null;
+  }
+}
 
 const isToolName = (name: string): name is ToolName => (TOOL_NAMES as readonly string[]).includes(name);
 
@@ -119,13 +138,20 @@ export async function POST(request: Request) {
     return Response.json({ error: "Sova isn't set up yet: OPENAI_API_KEY is missing on the server." }, { status: 500 });
   }
 
+  const token = await readToken();
+  if (!token) return Response.json(SIGN_IN_RESPONSE, { status: 401 });
+  const borrower = await readAccount(token);
+  if (!borrower) return Response.json(SIGN_IN_RESPONSE, { status: 401 });
+
   const parsed = RequestSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return Response.json({ error: "Invalid request." }, { status: 400 });
-  const { messages, lead: incoming, memory, borrower } = parsed.data;
+  const { messages, lead: incoming, memory, conversationId } = parsed.data;
   if (messages[messages.length - 1].role !== "user") return Response.json({ error: "The last message must be the client's." }, { status: 400 });
 
   // The decision is never taken from the browser: it's made again here from the facts.
   let lead: LeadState = settle({ ...incoming, assessment: null }).state;
+  // How the facts stood when this run began, to see later whether it changed anything.
+  const leadBefore = lead;
   // A plain answer to the question just asked is recorded by code, before the model runs.
   const latestUserText = messages[messages.length - 1].content;
   const quick = plainAnswer(plan(lead, memory, borrower).step, latestUserText);
@@ -223,6 +249,8 @@ export async function POST(request: Request) {
           const said = [...new Set([...context.lead.said, ...last.say.map((line) => line.id)])];
           context.lead = { ...context.lead, said };
         }
+        // Tell the backend what the client confirmed in this run (creates the case the first time).
+        context.lead = await syncCase(token, conversationId, leadBefore, context.lead, borrower);
         send({ type: "state", lead: context.lead });
         if (last?.ask && last.options) send({ type: "suggestions", options: last.options });
 

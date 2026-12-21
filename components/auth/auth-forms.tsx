@@ -3,24 +3,17 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useRef, useState } from "react";
+import { isValidPhoneNumber } from "react-phone-number-input";
 
-import {
-  AuthError,
-  type PendingUser,
-  commitRegistration,
-  commitSignIn,
-  isEmail,
-  passwordStrength,
-  signInDemo,
-  verifyRegistration,
-  verifySignIn,
-} from "@/lib/mock-auth";
+import { AuthError, type Borrower, isEmail, passwordStrength, register, signIn } from "@/lib/auth";
 
 import { useToast } from "../toast-provider";
 import { type FormStatus, useAuthShell } from "./auth-shell";
+import { PhoneField } from "./phone-field";
 
-type FieldName = "name" | "email" | "password";
-type Errors = Partial<Record<FieldName | "form", string>>;
+type Errors = Partial<
+  Record<"identifier" | "username" | "firstName" | "lastName" | "email" | "phone" | "password" | "form", string>
+>;
 
 function wait(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -51,14 +44,19 @@ function useFormStatus() {
 
 // ---------- Sign in ----------
 
-export function SignInForm() {
+export function SignInForm({
+  onDone,
+  onSwitch,
+}: {
+  onDone?: (borrower: Borrower) => void;
+  onSwitch?: () => void;
+}) {
   const router = useRouter();
-  const [email, setEmail] = useState("");
+  const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [errors, setErrors] = useState<Errors>({});
   const { status, report, onInput } = useFormStatus();
-  const [demo, setDemo] = useState(false);
-  const emailInput = useRef<HTMLInputElement>(null);
+  const identifierInput = useRef<HTMLInputElement>(null);
   const passwordInput = useRef<HTMLInputElement>(null);
   const locked = status === "busy" || status === "success";
 
@@ -66,54 +64,47 @@ export function SignInForm() {
   // out must not show "Welcome back" on a locked form, so the form starts over once it's hidden.
   useEffect(
     () => () => {
-      setDemo(false);
       setErrors({});
+      setIdentifier("");
       setPassword("");
     },
     [],
   );
 
-  async function finish(user: PendingUser) {
+  async function finish(borrower: Borrower) {
     report("success");
-    await wait(750);
-    commitSignIn(user);
-    router.replace("/");
+    await wait(onDone ? 350 : 750);
+    if (onDone) onDone(borrower);
+    else router.replace("/");
   }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (locked) return;
     const next: Errors = {};
-    if (!isEmail(email)) next.email = email.trim() ? "That doesn't look like an email address." : "Enter your email.";
+    if (!identifier.trim()) next.identifier = "Enter your email or phone.";
     if (!password) next.password = "Enter your password.";
     setErrors(next);
-    if (next.email || next.password) {
+    if (next.identifier || next.password) {
       report("error");
-      (next.email ? emailInput : passwordInput).current?.focus();
+      (next.identifier ? identifierInput : passwordInput).current?.focus();
       return;
     }
 
     report("busy");
     try {
-      await finish(await verifySignIn({ email, password }));
+      await finish(await signIn({ identifier: identifier.trim(), password }));
     } catch (error) {
       if (!(error instanceof AuthError)) throw error;
       setErrors({ [error.field]: error.message });
       report("error");
-      if (error.field === "email") emailInput.current?.focus();
       if (error.field === "password") {
         passwordInput.current?.focus();
         passwordInput.current?.select();
+      } else if (error.field !== "form") {
+        identifierInput.current?.focus();
       }
     }
-  }
-
-  async function handleDemo() {
-    if (locked) return;
-    setDemo(true);
-    setErrors({});
-    report("busy");
-    await finish(await signInDemo());
   }
 
   return (
@@ -127,17 +118,16 @@ export function SignInForm() {
 
       <form onSubmit={handleSubmit} noValidate className="mt-7 flex flex-col gap-4" style={{ "--i": 2 } as React.CSSProperties}>
         <TextField
-          ref={emailInput}
-          label="Email"
-          type="email"
-          value={email}
+          ref={identifierInput}
+          label="Email or phone"
+          value={identifier}
           onChange={(value) => {
-            setEmail(value);
-            if (errors.email) setErrors({});
+            setIdentifier(value);
+            if (errors.identifier) setErrors((current) => ({ ...current, identifier: undefined }));
           }}
-          autoComplete="email"
-          placeholder="you@example.com"
-          error={errors.email}
+          autoComplete="username"
+          placeholder="you@example.com or (604) 555-0134"
+          error={errors.identifier}
           disabled={locked}
           onInput={onInput}
         />
@@ -154,23 +144,26 @@ export function SignInForm() {
           disabled={locked}
           onInput={onInput}
         />
+        {errors.form && (
+          <p role="alert" className="text-[13px] text-[#c4321e]">
+            {errors.form}
+          </p>
+        )}
 
-        <SubmitButton status={demo ? "idle" : status} idle="Sign in" busy="Signing in…" done="Welcome back" disabled={locked} />
+        <SubmitButton status={status} idle="Sign in" busy="Signing in…" done="Welcome back" disabled={locked} />
       </form>
-
-      <div style={{ "--i": 3 } as React.CSSProperties}>
-        <Divider />
-        <button type="button" onClick={handleDemo} disabled={locked && !demo} className="btn btn-secondary btn-lg demo-btn w-full">
-          {demo && status === "busy" ? <Spinner /> : demo && status === "success" ? <Check /> : <Sparkles />}
-          Try the demo
-        </button>
-      </div>
 
       <p className="mt-6 text-center text-sm text-[var(--color-muted)]" style={{ "--i": 4 } as React.CSSProperties}>
         New to OneSovereign?{" "}
-        <Link href="/register" className="link font-medium">
-          Create an account
-        </Link>
+        {onSwitch ? (
+          <button type="button" onClick={onSwitch} className="link cursor-pointer font-medium">
+            Create an account
+          </button>
+        ) : (
+          <Link href="/register" className="link font-medium">
+            Create an account
+          </Link>
+        )}
       </p>
     </div>
   );
@@ -178,16 +171,28 @@ export function SignInForm() {
 
 // ---------- Register ----------
 
-export function RegisterForm() {
+export function RegisterForm({
+  onDone,
+  onSwitch,
+}: {
+  onDone?: (borrower: Borrower) => void;
+  onSwitch?: () => void;
+}) {
   const router = useRouter();
   const toast = useToast();
-  const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
+  const [firstName, setFirstName] = useState("");
+  const [lastName, setLastName] = useState("");
   const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
   const [errors, setErrors] = useState<Errors>({});
   const { status, report, onInput } = useFormStatus();
-  const nameInput = useRef<HTMLInputElement>(null);
+  const usernameInput = useRef<HTMLInputElement>(null);
+  const firstNameInput = useRef<HTMLInputElement>(null);
+  const lastNameInput = useRef<HTMLInputElement>(null);
   const emailInput = useRef<HTMLInputElement>(null);
+  const phoneInput = useRef<HTMLInputElement>(null);
   const passwordInput = useRef<HTMLInputElement>(null);
   const locked = status === "busy" || status === "success";
 
@@ -195,14 +200,17 @@ export function RegisterForm() {
   useEffect(
     () => () => {
       setErrors({});
-      setName("");
+      setUsername("");
+      setFirstName("");
+      setLastName("");
       setEmail("");
+      setPhone("");
       setPassword("");
     },
     [],
   );
 
-  function clear(field: FieldName) {
+  function clear(field: keyof Errors) {
     if (errors[field]) setErrors((current) => ({ ...current, [field]: undefined }));
   }
 
@@ -210,30 +218,51 @@ export function RegisterForm() {
     event.preventDefault();
     if (locked) return;
     const next: Errors = {};
-    if (!name.trim()) next.name = "Enter your name.";
+    if (!/^[A-Za-z0-9_.]{3,30}$/.test(username.trim())) next.username = "Use 3-30 letters, numbers, underscores or dots.";
+    if (!firstName.trim()) next.firstName = "Enter your first name.";
+    if (!lastName.trim()) next.lastName = "Enter your last name.";
     if (!isEmail(email)) next.email = email.trim() ? "That doesn't look like an email address." : "Enter your email.";
+    if (!phone) next.phone = "Enter your phone number.";
+    else if (!isValidPhoneNumber(phone)) next.phone = "That doesn't look like a valid phone number.";
     if (password.length < 8) next.password = "Use at least 8 characters.";
     setErrors(next);
-    const first = (["name", "email", "password"] as const).find((field) => next[field]);
+    const first = (["username", "firstName", "lastName", "email", "phone", "password"] as const).find((field) => next[field]);
     if (first) {
       report("error");
-      ({ name: nameInput, email: emailInput, password: passwordInput })[first].current?.focus();
+      ({ username: usernameInput, firstName: firstNameInput, lastName: lastNameInput, email: emailInput, phone: phoneInput, password: passwordInput })[
+        first
+      ].current?.focus();
       return;
     }
 
     report("busy");
     try {
-      const user = await verifyRegistration({ name, email, password });
+      const borrower = await register({
+        username: username.trim(),
+        firstName: firstName.trim(),
+        lastName: lastName.trim(),
+        email: email.trim(),
+        phone,
+        password,
+      });
       report("success");
-      await wait(850);
-      commitRegistration(user);
-      toast.showSuccess("Account created. Welcome to OneSovereign.");
-      router.replace("/");
+      await wait(onDone ? 350 : 850);
+      if (onDone) {
+        onDone(borrower);
+      } else {
+        toast.showSuccess("Account created. Welcome to OneSovereign.");
+        router.replace("/");
+      }
     } catch (error) {
       if (!(error instanceof AuthError)) throw error;
       setErrors({ [error.field]: error.message });
       report("error");
-      if (error.field === "email") emailInput.current?.focus();
+      if (error.field === "password") {
+        passwordInput.current?.focus();
+        passwordInput.current?.select();
+      } else if (error.field === "email") emailInput.current?.focus();
+      else if (error.field === "username") usernameInput.current?.focus();
+      else if (error.field === "phone") phoneInput.current?.focus();
     }
   }
 
@@ -248,19 +277,53 @@ export function RegisterForm() {
 
       <form onSubmit={handleSubmit} noValidate className="mt-7 flex flex-col gap-4" style={{ "--i": 2 } as React.CSSProperties}>
         <TextField
-          ref={nameInput}
-          label="Full name"
-          value={name}
+          ref={usernameInput}
+          label="Username"
+          value={username}
           onChange={(value) => {
-            setName(value);
-            clear("name");
+            setUsername(value);
+            clear("username");
           }}
-          autoComplete="name"
-          placeholder="e.g. Maya Chen"
-          error={errors.name}
+          autoComplete="username"
+          placeholder="mayachen"
+          error={errors.username}
           disabled={locked}
           onInput={onInput}
         />
+        <div className="flex flex-col gap-4 sm:flex-row">
+          <div className="min-w-0 flex-1">
+            <TextField
+              ref={firstNameInput}
+              label="First name"
+              value={firstName}
+              onChange={(value) => {
+                setFirstName(value);
+                clear("firstName");
+              }}
+              autoComplete="given-name"
+              placeholder="Maya"
+              error={errors.firstName}
+              disabled={locked}
+              onInput={onInput}
+            />
+          </div>
+          <div className="min-w-0 flex-1">
+            <TextField
+              ref={lastNameInput}
+              label="Last name"
+              value={lastName}
+              onChange={(value) => {
+                setLastName(value);
+                clear("lastName");
+              }}
+              autoComplete="family-name"
+              placeholder="Chen"
+              error={errors.lastName}
+              disabled={locked}
+              onInput={onInput}
+            />
+          </div>
+        </div>
         <TextField
           ref={emailInput}
           label="Email"
@@ -273,6 +336,18 @@ export function RegisterForm() {
           autoComplete="email"
           placeholder="you@example.com"
           error={errors.email}
+          disabled={locked}
+          onInput={onInput}
+        />
+        <PhoneField
+          ref={phoneInput}
+          label="Phone"
+          value={phone}
+          onChange={(value) => {
+            setPhone(value);
+            clear("phone");
+          }}
+          error={errors.phone}
           disabled={locked}
           onInput={onInput}
         />
@@ -290,15 +365,26 @@ export function RegisterForm() {
           onInput={onInput}
           strength
         />
+        {errors.form && (
+          <p role="alert" className="text-[13px] text-[#c4321e]">
+            {errors.form}
+          </p>
+        )}
 
         <SubmitButton status={status} idle="Create account" busy="Creating account…" done="You're in" disabled={locked} />
       </form>
 
       <p className="mt-6 text-center text-sm text-[var(--color-muted)]" style={{ "--i": 3 } as React.CSSProperties}>
         Already have an account?{" "}
-        <Link href="/login" className="link font-medium">
-          Sign in
-        </Link>
+        {onSwitch ? (
+          <button type="button" onClick={onSwitch} className="link cursor-pointer font-medium">
+            Sign in
+          </button>
+        ) : (
+          <Link href="/login" className="link font-medium">
+            Sign in
+          </Link>
+        )}
       </p>
     </div>
   );
@@ -467,16 +553,6 @@ function SubmitButton({ status, idle, busy, done, disabled }: { status: FormStat
   );
 }
 
-function Divider() {
-  return (
-    <div className="my-5 flex items-center gap-3 text-xs text-[var(--color-faint)]" aria-hidden="true">
-      <span className="h-px flex-1 bg-[var(--color-frame)]" />
-      or
-      <span className="h-px flex-1 bg-[var(--color-frame)]" />
-    </div>
-  );
-}
-
 // ---------- Icons ----------
 
 function Spinner({ light = false }: { light?: boolean }) {
@@ -489,15 +565,6 @@ function Check() {
   return (
     <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
       <path className="check-draw" d="M3.5 8.5l3 3 6-7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function Sparkles() {
-  return (
-    <svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true" className="demo-sparkle">
-      <path d="M6.5 2.5 7.6 5.9 11 7l-3.4 1.1L6.5 11.5 5.4 8.1 2 7l3.4-1.1Z" fill="#F6C445" stroke="#1f1e1d" strokeWidth="1.1" strokeLinejoin="round" />
-      <path d="M12 10.5v3M10.5 12h3" stroke="#1f1e1d" strokeWidth="1.2" strokeLinecap="round" />
     </svg>
   );
 }

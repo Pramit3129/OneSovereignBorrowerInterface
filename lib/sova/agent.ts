@@ -32,10 +32,13 @@ import type { ToolOutputs } from "./protocol";
 import { LINES, type Plan, factsAskedAt, isQuestion, plan, settle } from "./script";
 import { settingsFor } from "./model";
 
+// The signed-in borrower, read from the backend by /api/chat.
+export type Account = { firstName: string; fullName: string; email: string; phone: string; username: string };
+
 export type SovaContext = {
   lead: LeadState;
   memory: ClientMemory;
-  account: { firstName: string; fullName: string; email: string };
+  account: { firstName: string; fullName: string; email: string; phone: string; username: string };
   // The plan the latest model call was given, so the route knows which script lines were said.
   lastPlan: Plan | null;
   // The client's latest message, to check contact details against.
@@ -54,7 +57,11 @@ function contactIsGenuine(fact: "fullName" | "phone" | "email", value: string, c
   const typed = fact === "phone" ? digits(value).length >= 7 && digits(said).includes(digits(value)) : squash(said).includes(squash(value));
   if (typed) return true;
   const asking = context.lastPlan?.step.startsWith("contact") ?? false;
-  const known = { fullName: [context.memory.fullName, context.account.fullName], phone: [context.memory.phone], email: [context.memory.email, context.account.email] }[fact];
+  const known = {
+    fullName: [context.memory.fullName, context.account.fullName],
+    phone: [context.memory.phone, context.account.phone],
+    email: [context.memory.email, context.account.email],
+  }[fact];
   return asking && known.some((candidate) => candidate && squash(candidate) === squash(value));
 }
 
