@@ -2,8 +2,7 @@ import type { Metadata } from "next";
 
 import { ChatApp } from "@/components/chat/chat-app";
 
-// Gated by the mock auth: RequireAuth (in the layout) renders this page only in the browser, once it
-// knows who is signed in, so instant-navigation validation can't see it. Remove with real auth.
+// The chat learns who is signed in only in the browser (/api/auth/me), so it can't be prerendered with the session.
 export const instant = false;
 
 export const metadata: Metadata = { title: "Sova · OneSovereign" };

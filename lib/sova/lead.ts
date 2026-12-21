@@ -76,7 +76,15 @@ export type Handoff = { route: "specialist" | "conventional"; assignee: string; 
 export type Said = "welcome_back" | "intro" | "bank_advice" | "routing" | "shortfall" | "decline";
 
 // skipped: questions the client couldn't or wouldn't answer, so they aren't asked again.
-export type LeadState = { facts: LeadFacts; said: Said[]; skipped: LeadFact[]; assessment: Assessment | null; handoff: Handoff | null };
+export type LeadState = {
+  facts: LeadFacts;
+  said: Said[];
+  skipped: LeadFact[];
+  assessment: Assessment | null;
+  handoff: Handoff | null;
+  // The case created in the backend for this conversation, once there's enough to open one.
+  caseId: string | null;
+};
 
 // What Sova remembers about the client across chats (kept in the browser, per account).
 export type ClientMemory = {
@@ -116,7 +124,7 @@ export const EMPTY_FACTS: LeadFacts = {
   notes: null,
 };
 
-export const EMPTY_LEAD: LeadState = { facts: EMPTY_FACTS, said: [], skipped: [], assessment: null, handoff: null };
+export const EMPTY_LEAD: LeadState = { facts: EMPTY_FACTS, said: [], skipped: [], assessment: null, handoff: null, caseId: null };
 export const EMPTY_MEMORY: ClientMemory = { fullName: null, phone: null, email: null, referralSource: null, inquiries: [] };
 
 export const FACT_LABELS: Record<Exclude<LeadFact, "notes">, string> = {

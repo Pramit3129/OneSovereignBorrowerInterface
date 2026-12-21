@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { createContext, useContext, useEffect, useState } from "react";
 
-import { useSession } from "@/lib/mock-auth";
+import { useSession } from "@/lib/auth";
 
 import { AuthScene } from "./auth-scene";
 
@@ -25,10 +25,11 @@ type AuthApi = {
 
 const AuthContext = createContext<AuthApi | null>(null);
 
+// Outside the shell (the auth modal) there is no page to shake, so reporting does nothing.
+const NO_SHELL: AuthApi = { report: () => {} };
+
 export function useAuthShell() {
-  const api = useContext(AuthContext);
-  if (!api) throw new Error("useAuthShell must be used inside <AuthShell>.");
-  return api;
+  return useContext(AuthContext) ?? NO_SHELL;
 }
 
 export function AuthShell({ children }: { children: React.ReactNode }) {
@@ -46,10 +47,10 @@ export function AuthShell({ children }: { children: React.ReactNode }) {
   // The layout is kept alive (hidden) after you leave; come back to the lights off.
   useEffect(() => () => setStatus("idle"), []);
 
-  // Already signed in: straight to your home.
+  // Already signed in: straight to your home. (Signing in just now has its own pause, then moves on.)
   useEffect(() => {
-    if (session) router.replace("/");
-  }, [session, router]);
+    if (session && status !== "success") router.replace("/");
+  }, [session, status, router]);
 
   useEffect(() => {
     router.prefetch("/");
@@ -74,9 +75,6 @@ export function AuthShell({ children }: { children: React.ReactNode }) {
               <div className="auth-card materialize">{children}</div>
             </div>
           </div>
-          <p className="rise-in mt-5 max-w-[420px] px-4 text-center text-xs leading-5 text-[var(--color-faint)]" style={{ animationDelay: "700ms" }}>
-            Preview build: accounts are stored in this browser only, and nothing is sent to a server.
-          </p>
         </main>
       </div>
     </AuthContext>

@@ -217,7 +217,11 @@ export type Plan = {
 // Questions written as questions are asked word for word; instructions are phrased by the model.
 export const isQuestion = (ask: string) => ask.trim().endsWith("?") && !/^(Ask|Take|Collect|Confirm|Explain)\b/.test(ask);
 
-export function plan(state: LeadState, memory: ClientMemory, account: { fullName: string; email: string }): Plan {
+export function plan(
+  state: LeadState,
+  memory: ClientMemory,
+  account: { fullName: string; email: string; phone?: string | null },
+): Plan {
   const { facts, said, skipped, assessment, handoff } = state;
   const say: Plan["say"] = [];
   const once = (id: Said, text: string) => {
@@ -263,7 +267,7 @@ export function plan(state: LeadState, memory: ClientMemory, account: { fullName
     const known = [
       ["name", facts.fullName ?? memory.fullName ?? account.fullName],
       ["email", facts.email ?? memory.email ?? account.email],
-      ["phone", facts.phone ?? memory.phone],
+      ["phone", facts.phone ?? memory.phone ?? account.phone],
     ].filter(([, value]) => value);
     const confirm = known.length ? ` You already have, from their account or an earlier chat: ${known.map(([key, value]) => `${key} ${value}`).join(", ")}. Confirm those rather than asking again, and save them once confirmed.` : "";
     return {

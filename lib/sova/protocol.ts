@@ -16,7 +16,7 @@ export type ChatRequest = {
   messages: TranscriptMessage[];
   lead: LeadState;
   memory: ClientMemory;
-  borrower: { firstName: string; fullName: string; email: string };
+  conversationId: string;
 };
 
 export const TOOL_NAMES = ["save_lead_details"] as const;
