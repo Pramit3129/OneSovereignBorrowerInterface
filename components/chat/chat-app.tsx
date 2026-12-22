@@ -11,6 +11,7 @@ import { LINES, progress } from "@/lib/sova/script";
 import { AccountMenu } from "../account-menu";
 import { AiFace, type FaceMood, type Gaze } from "../ai-face";
 import { AuthModal } from "../auth/auth-modal";
+import { ContactButton } from "../contact-button";
 import { DocArt } from "../landing-art";
 import { Reveal } from "../motion";
 import { useToast } from "../toast-provider";
@@ -692,6 +693,7 @@ function ChatWorkspace({ user }: { user: Borrower | null }) {
                   <span className="hidden sm:inline">New chat</span>
                 </button>
               )}
+              <ContactButton />
               <AccountMenu onSignIn={() => setAuthOpen(true)} />
             </div>
           </header>

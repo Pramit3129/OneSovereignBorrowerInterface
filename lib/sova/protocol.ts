@@ -19,7 +19,7 @@ export type ChatRequest = {
   conversationId: string;
 };
 
-export const TOOL_NAMES = ["save_lead_details"] as const;
+export const TOOL_NAMES = ["save_lead_details", "show_contact"] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
 // What each tool returns, which is also what its card renders.
@@ -34,6 +34,8 @@ export type ToolOutputs = {
     // With a handoff: the facts it carries, for its card.
     facts: LeadFacts | null;
   };
+  // The card reads CONTACT itself, so the model never sees the details.
+  show_contact: { shown: true };
 };
 
 export type StreamEvent =

@@ -8,6 +8,7 @@ import { type CaseDocument, type CaseDocuments, DocumentError, loadCaseDocuments
 
 import { AccountMenu } from "../account-menu";
 import { AuthModal } from "../auth/auth-modal";
+import { ContactButton } from "../contact-button";
 
 /*
  * Everything around the consent and documents pages: the top bar, and the states before there is
@@ -50,12 +51,15 @@ export function CaseGate({ caseId, children }: { caseId: string; children: (view
 function CaseShell({ children, onSignIn, showAccount }: { children: React.ReactNode; onSignIn: () => void; showAccount: boolean }) {
   return (
     <div className="flex min-h-dvh flex-1 flex-col">
-      <header className="flex h-16 shrink-0 items-center justify-between border-b border-[var(--color-frame)] px-5 sm:px-8">
+      <header className="relative flex h-16 shrink-0 items-center justify-between border-b border-[var(--color-frame)] px-5 sm:px-8">
         <Link href="/" className="flex items-center gap-2.5 rounded-[10px] text-[15px] font-semibold tracking-[-0.01em]">
           <span className="flex h-7 w-7 items-center justify-center rounded-[8px] bg-black text-[13px] font-semibold text-white">O</span>
           OneSovereign
         </Link>
-        {showAccount && <AccountMenu onSignIn={onSignIn} />}
+        <div className="flex items-center gap-2">
+          <ContactButton />
+          {showAccount && <AccountMenu onSignIn={onSignIn} />}
+        </div>
       </header>
       <main className="mx-auto w-full max-w-4xl flex-1 px-4 py-8 sm:px-8 sm:py-12">{children}</main>
     </div>
