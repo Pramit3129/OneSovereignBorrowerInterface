@@ -38,6 +38,8 @@ export const LINES = {
   purchaseDecline: "We would be happy to help, but unfortunately, with the down payment available, we are unable to help at this time.",
   locationDecline: "We would be happy to help, but unfortunately, due to the location of the property, your request falls outside our lender's guidelines.",
   suggestBank: "I would suggest visiting your local bank and speaking to them to see if they can help.",
+  // Said with the contact card, when Sova can't answer or is asked for a person.
+  cantAnswer: "That's something one of our team can answer for you directly. You can reach them here.",
 } as const;
 
 // ---------- The interview, in the script's order ----------
@@ -381,6 +383,67 @@ export const SCRIPTED_QUESTIONS: string[] = [
   ),
 ].filter(isQuestion);
 
+// Someone at the brokerage, as a client names them. "my broker" is their own, so it isn't here.
+const PERSON = "(?:(?:a|an|the|your|one of your|one of the) )?(?:(?:real|actual|live|mortgage) )*(?:person|human|someone|somebody|broker|agent|specialist|advisor|adviser|representative|rep|team)s?\\b";
+const REACH = "(?:talk (?:to|with)|speak (?:to|with)|chat with|contact|call|phone|email|reach|meet with|get in touch with|connect with)";
+const CONTACT_DETAIL = "(?:phone number|phone|number|email address|email|contact details|contact info|contact information)\\b";
+const ASKING = "(?:(?:can|could|may) (?:i|we)|(?:i|we) (?:want|need|wish) to|(?:i|we) wanna|(?:i|we)(?:'d| would) (?:like|love) to|let me|how (?:do|can|could) (?:i|we)|is there (?:a|any) way to)";
+
+// Each is matched against one sentence, in lower case. Past tense ("I spoke to a broker") matches none.
+const PERSON_REQUESTS = [
+  // "Can I talk to a real person?"
+  new RegExp(`\\b${ASKING} (?:please )?${REACH} ${PERSON}`),
+  // "Contact a human", "Please connect me with a broker"
+  new RegExp(`^(?:please )?(?:${REACH}|connect me (?:to|with)|put me through to|transfer me to|get me) ${PERSON}`),
+  // "Can you connect me with a broker?"
+  new RegExp(`\\b(?:can|could|will|would) you (?:please )?(?:connect me (?:to|with)|put me through to|transfer me to) ${PERSON}`),
+  // "How can I contact you?", but not "Can I email you my documents?": "you" must end the sentence
+  /\b(?:(?:can|could|may) i|how (?:do|can|could) i) (?:call|phone|email|contact|reach|talk to|talk with|speak to|speak with|chat with) you$/,
+  // "I need a human". Only these nouns: "I need a mortgage broker" is their situation.
+  /\b(?:i|we) (?:need|want) (?:a )?(?:(?:real|live|actual) )?(?:person|human)\b/,
+  // "Is there a number I can call?"
+  /\bis there a (?:phone )?number(?: (?:i|we) can (?:call|reach)\b|$)/,
+  // "What's your phone number?", "Can I get your email?"
+  new RegExp(`\\b(?:what's|what is) your ${CONTACT_DETAIL}`),
+  new RegExp(`\\b(?:(?:can|could|may) (?:i|we) (?:get|have)|do you have) (?:a|your) ${CONTACT_DETAIL}`),
+  // "Call me", "Can someone call me?" but not "the bank said they'd call me"
+  /^(?:please )?(?:call me|give me a call)(?: (?:back|please|now|at|on|tomorrow|today|later|after|when|asap)\b.*)?$/,
+  /^please (?:call me|give me a call)\b/,
+  /\b(?:can|could|will|would) (?:you|someone|somebody|a broker|a person) (?:please )?(?:call|phone|email|contact) me\b/,
+  // "A real person, please"
+  /^(?:a )?(?:real |live )?(?:person|human),? please$/,
+];
+
+// True only when the client is asking to reach someone now, not when they mention a broker.
+export function asksForPerson(text: string) {
+  const sentences = text.toLowerCase().replace(/\u2019/g, "'").split(/[.!?;\n]+/);
+  for (const sentence of sentences) {
+    const clean = sentence.replace(/\s+/g, " ").trim();
+    if (PERSON_REQUESTS.some((pattern) => pattern.test(clean))) return true;
+  }
+  return false;
+}
+
+// Every number in the text, however it was written: "650k", "650,000" and plain "5.2".
+function numbersIn(text: string) {
+  const numbers = amountsIn(text);
+  for (const match of text.matchAll(/\d[\d,]*(\.\d+)?/g)) numbers.push(Number(match[0].replace(/,/g, "")));
+  return numbers;
+}
+
+// A $ amount or a percentage in the reply that none of the allowed texts holds.
+export function madeUpFigure(reply: string, allowed: string[]) {
+  const known = new Set<number>();
+  for (const text of allowed) {
+    for (const number of numbersIn(text)) known.add(number);
+  }
+  // Only figures marked as money or percent: a year or a phone number isn't a claim.
+  const figures: number[] = [];
+  for (const match of reply.matchAll(/\$\s?\d[\d,]*(\.\d+)?(\s?(k|thousand|m|mm|mil|million)\b)?/gi)) figures.push(...amountsIn(match[0]));
+  for (const match of reply.matchAll(/(\d+(\.\d+)?)\s?(%|percent\b|per cent\b)/gi)) figures.push(Number(match[1]));
+  return figures.some((figure) => !known.has(figure));
+}
+
 export function plainAnswer(step: string, text: string): Partial<LeadFacts> | null {
   const reply = text.trim();
   const boolean = BOOLEAN_STEPS[step];
@@ -399,6 +462,7 @@ export function plainAnswer(step: string, text: string): Partial<LeadFacts> | nu
     const amounts = amountsIn(reply);
     if (amounts.length === 1) return { [amount]: amounts[0] };
   }
-  if (step === "interview:situation" && reply.split(/\s+/).length >= 3) return { situation: reply.slice(0, 500) };
+  // A request for a person isn't their situation.
+  if (step === "interview:situation" && !asksForPerson(reply) && reply.split(/\s+/).length >= 3) return { situation: reply.slice(0, 500) };
   return null;
 }

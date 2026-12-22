@@ -4,10 +4,10 @@ import { z } from "zod";
 import { type Account, FACT_NAMES, LeadFactsSchema, type SovaContext, sovaOn } from "@/lib/sova/agent";
 import { backendFetch } from "@/lib/backend";
 import { PRICES, SOVA_MODEL, costOf } from "@/lib/sova/model";
-import type { LeadState } from "@/lib/sova/lead";
+import { type LeadState, money } from "@/lib/sova/lead";
 import type { StreamEvent, ToolName } from "@/lib/sova/protocol";
 import { TOOL_NAMES } from "@/lib/sova/protocol";
-import { SCRIPTED_QUESTIONS, isQuestion, plainAnswer, plan, settle, without } from "@/lib/sova/script";
+import { LINES, type Plan, SCRIPTED_QUESTIONS, asksForPerson, isQuestion, madeUpFigure, plainAnswer, plan, settle, without } from "@/lib/sova/script";
 import { syncCase } from "@/lib/sova/case-sync";
 import { readToken } from "@/lib/session-cookie";
 
@@ -79,6 +79,22 @@ const loose = (value: string) =>
     .replace(/[\u201c\u201d]/g, '"')
     .replace(/\s+/g, " ")
     .trim();
+
+// Everything a figure in Sova's reply may come from.
+function figureSources(clientTexts: string[], lead: LeadState, last: Plan | null) {
+  const sources = [...clientTexts, JSON.stringify(lead.facts)];
+  const assessment = lead.assessment;
+  if (assessment) {
+    sources.push(money(assessment.stake), money(assessment.requiredStake), money(assessment.propertyValue));
+    sources.push(Math.round(assessment.stakeRatio * 100) + "%", Math.round(assessment.requiredRatio * 100) + "%");
+  }
+  for (const line of last?.say ?? []) sources.push(line.text);
+  if (last?.ask) sources.push(last.ask);
+  for (const line of Object.values(LINES)) {
+    if (typeof line === "string") sources.push(line);
+  }
+  return sources;
+}
 
 // Drops a JSON object the model sometimes writes at the start of a reply instead of calling the
 // tool. Sova's replies never start with "{", so anything that does is held back until it closes.
@@ -182,6 +198,7 @@ export async function POST(request: Request) {
       // The text since the latest tool call: the reply's last paragraph group, which can be corrected.
       let segment = "";
       let patched = 0;
+      let contactShown = false;
       // A script line counts as said the moment it streams, so a later model call in the same run
       // isn't told to say it again.
       const markSaid = () => {
@@ -210,6 +227,7 @@ export async function POST(request: Request) {
             const raw = event.item.rawItem;
             if (raw.type === "function_call" && isToolName(raw.name)) {
               send({ type: "tool_start", id: raw.callId, name: raw.name });
+              if (raw.name === "show_contact") contactShown = true;
               segment = "";
             }
           } else if (event.name === "tool_output" && event.item.type === "tool_call_output_item") {
@@ -226,6 +244,8 @@ export async function POST(request: Request) {
         // turn) is taken out, and a script line or the planned question it left out is added, word
         // for word, so the client always hears the right question (and the record stays true).
         const last = context.lastPlan;
+        // All the text the client ends up seeing, after the corrections below.
+        let finalReply = spoken;
         if (last) {
           const asked = last.ask && isQuestion(last.ask) ? last.ask : null;
           let reply = segment;
@@ -236,6 +256,7 @@ export async function POST(request: Request) {
           const heard = loose(spoken.slice(0, spoken.length - segment.length) + reply);
           if (asked && !heard.includes(loose(asked))) missing.push(asked);
           patched = missing.length + (stale ? 1 : 0);
+          finalReply = [spoken.slice(0, spoken.length - segment.length), reply, ...missing].filter(Boolean).join("\n\n");
           if (stale) {
             console.warn("[sova] took out a question that wasn't this turn's:", segment.trim());
             send({ type: "replace_text", text: [reply, ...missing].filter(Boolean).join("\n\n") });
@@ -252,6 +273,22 @@ export async function POST(request: Request) {
         // Tell the backend what the client confirmed in this run (creates the case the first time).
         context.lead = await syncCase(token, conversationId, leadBefore, context.lead, borrower);
         send({ type: "state", lead: context.lead });
+        // The card the model should have shown: a person was asked for, Sova couldn't answer, or
+        // it stated a figure nobody gave it.
+        if (!contactShown) {
+          const heard = loose(finalReply);
+          let needed = asksForPerson(latestUserText) || heard.includes(loose(LINES.cantAnswer)) || heard.includes(loose(LINES.ratesAndFees));
+          const clientTexts = messages.filter((message) => message.role === "user").map((message) => message.content);
+          if (!needed && madeUpFigure(finalReply, figureSources(clientTexts, context.lead, last))) {
+            console.warn("[sova] the reply had a figure nobody gave it; showing the contact card");
+            needed = true;
+          }
+          if (needed) {
+            const id = "contact-" + crypto.randomUUID();
+            send({ type: "tool_start", id, name: "show_contact" });
+            send({ type: "tool_result", id, name: "show_contact", output: { shown: true } });
+          }
+        }
         if (last?.ask && last.options) send({ type: "suggestions", options: last.options });
 
         const used = result.state.usage;

@@ -7,6 +7,7 @@ import { type Assessment, FACT_LABELS, type Handoff, type LeadFact, type LeadFac
 import type { ToolName, ToolOutputs } from "@/lib/sova/protocol";
 
 import { AiFace } from "../ai-face";
+import { ContactCard } from "../contact-card";
 import { StateIcon } from "../state-icon";
 
 /*
@@ -104,6 +105,9 @@ function AssistantMessage({
   const streaming = message.status === "streaming";
   const settled = message.status === "done" || message.status === "stopped" || message.status === "error";
   const last = parts[parts.length - 1];
+  // One contact card at most, after the text that points to it, however often the model asked.
+  const contactFound = parts.some((part) => part.kind === "tool" && part.name === "show_contact" && part.status === "done");
+  const showContact = (contactFound && !streaming) || message.status === "error" || message.feedback === "down";
   // Waiting on the model: before anything arrives, and between a finished tool and the next words.
   const waiting = message.status === "thinking" || (streaming && (!last || (last.kind === "tool" && last.status === "done")));
   const working = waiting || (streaming && last?.kind === "tool");
@@ -152,6 +156,8 @@ function AssistantMessage({
           </div>
         )}
 
+        {showContact && <ContactPanel />}
+
         {settled && message.text && (
           <MessageActions
             text={message.text}
@@ -189,6 +195,7 @@ function AssistantMessage({
 
 const WORKING_LABEL: Record<ToolName, string> = {
   save_lead_details: "Noting that down",
+  show_contact: "Finding someone who can help",
 };
 
 function ToolView({ part }: { part: ToolPart }) {
@@ -202,6 +209,8 @@ function ToolView({ part }: { part: ToolPart }) {
       </p>
     );
   }
+  // The card is drawn once, at the end of the message.
+  if (part.name === "show_contact") return null;
   const output = part.output;
   return (
     <>
@@ -217,6 +226,14 @@ function ToolView({ part }: { part: ToolPart }) {
         </div>
       )}
     </>
+  );
+}
+
+function ContactPanel() {
+  return (
+    <div className="panel-in max-w-sm">
+      <ContactCard />
+    </div>
   );
 }
 

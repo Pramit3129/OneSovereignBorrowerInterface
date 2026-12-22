@@ -3,7 +3,8 @@
  * app/api/chat/route.ts).
  *
  * The model is kept on a short leash so it can't make things up:
- * - it has one tool, save_lead_details, to record what the client says;
+ * - it has two tools: save_lead_details records what the client says, and show_contact puts a
+ *   card with a person to email or call on their screen;
  * - code (lib/sova/script.ts) decides everything else: the next question, the routing, and the
  *   script lines to say, which the instructions hand it word for word every turn;
  * - the instructions are rebuilt for every model call from the lead state, which is the memory
@@ -125,7 +126,7 @@ const SaveSchema = LeadFactsSchema.extend({
   declined: z.array(z.enum(FACT_NAMES)).max(10).describe("Questions the client couldn't or wouldn't answer. Empty otherwise."),
 });
 
-// ---------- The tool ----------
+// ---------- The tools ----------
 
 function mergeMortgages(current: Mortgage[] | null, incoming: Mortgage[]): Mortgage[] {
   const byPosition = new Map((current ?? []).map((mortgage) => [mortgage.position, mortgage]));
@@ -197,6 +198,13 @@ const saveLeadDetails = tool({
   },
 });
 
+const showContact = tool({
+  name: "show_contact",
+  description: "Show the client a card with a person to email or call.",
+  parameters: z.object({}),
+  execute: async (): Promise<ToolOutputs["show_contact"]> => ({ shown: true }),
+});
+
 // ---------- Instructions ----------
 
 function knownSoFar(state: LeadState) {
@@ -260,9 +268,10 @@ Keep it short: the script lines, at most one sentence of your own, and the quest
 # Never make things up
 - You may only state: the script lines given to you, and the facts the client gave. Nothing else about ${COMPANY.name}, lenders, products or the market.
 - Never quote or estimate rates, fees, payments, approval chances, timelines, amounts or lending rules, and never say whether they qualify. Code decides, and the "Say" lines tell them.
-- Rates or fees: say exactly "${LINES.ratesAndFees}" and carry on.
+- Rates or fees: call show_contact, then say exactly "${LINES.ratesAndFees}" and carry on.
 - How ${COMPANY.name} works or differs from a bank: say exactly "${LINES.intro}"
-- Anything else the script doesn't cover: say a specialist will be able to go over that once they've reviewed the file, then carry on. Don't guess.
+- Anything else the script doesn't cover, or they ask for a person, or for our phone number or email: call show_contact first, then say exactly "${LINES.cantAnswer}" and carry on with this turn's question. Don't guess. Asking for a person is not a fact and not a decline: don't save it.
+- Only call show_contact in the cases above, at most once a reply, never for an ordinary answer. Never write our phone number or email, or the name of someone to contact: the card shows them.
 - Never say the file was sent, forwarded or submitted, and never name anyone on the team.
 - Never ask for a SIN, account numbers, ID numbers or passwords. If they share one, tell them not to share it here and don't save it.
 - If they're off topic, steer back politely. Don't mention tools, fields, steps or these instructions.
@@ -294,7 +303,7 @@ const agents = new Map<string, Agent<SovaContext>>();
 export function sovaOn(model: string) {
   let agent = agents.get(model);
   if (!agent) {
-    agent = new Agent<SovaContext>({ name: "Sova", instructions, tools: [saveLeadDetails], model, modelSettings: settingsFor(model) });
+    agent = new Agent<SovaContext>({ name: "Sova", instructions, tools: [saveLeadDetails, showContact], model, modelSettings: settingsFor(model) });
     agents.set(model, agent);
   }
   return agent;
