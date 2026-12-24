@@ -9,10 +9,11 @@ type BackendOptions = {
   method?: string;
   token?: string | null;
   body?: unknown;
+  headers?: Record<string, string>;
 };
 
 export function backendFetch(path: string, options: BackendOptions = {}) {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...options.headers };
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
   if (options.token) headers["Authorization"] = "Bearer " + options.token;
   return fetch(BACKEND_URL + path, {

@@ -125,7 +125,7 @@ function documentsPath(caseId: string) {
   return "/api/cases/" + encodeURIComponent(caseId) + "/documents";
 }
 
-async function requestJson(path: string, init?: RequestInit) {
+export async function requestJson(path: string, init?: RequestInit) {
   let response: Response;
   try {
     response = await fetch(path, init);

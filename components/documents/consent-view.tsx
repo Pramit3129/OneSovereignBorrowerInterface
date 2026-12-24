@@ -1,36 +1,88 @@
 "use client";
 
 import Link from "next/link";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+
+import { setSignedOut } from "@/lib/auth";
+import {
+  type ConsentState,
+  type ConsentStatement,
+  consentPdfHref,
+  loadConsent,
+  nameMatchesAccount,
+  type SignatureMethod,
+  type SignedConsent,
+  shortFingerprint,
+  signConsent,
+} from "@/lib/consent";
+import { DocumentError } from "@/lib/documents";
 
 import { StateIcon } from "../state-icon";
-import { CaseGate, type CaseView } from "./case-gate";
-import { Dropzone } from "./dropzone";
-import { UploadList } from "./upload-list";
-import { useUploads } from "./use-uploads";
+import { CaseGate, CaseSkeleton, type CaseView, MessageCard } from "./case-gate";
+import { SignaturePad, type SignaturePadHandle } from "./signature-pad";
+
+/*
+ * The consent page. The borrower ticks each statement, types their name and signs; the server
+ * checks all of it again, makes the signed PDF and keeps a record that can be checked later. The
+ * wording comes from the server, so what is shown here is always what the record says was shown.
+ */
 
 export function ConsentView({ caseId }: { caseId: string }) {
-  return <CaseGate caseId={caseId}>{(view) => <ConsentForm caseId={caseId} view={view} />}</CaseGate>;
+  return <CaseGate caseId={caseId}>{(view) => <ConsentLoader caseId={caseId} view={view} />}</CaseGate>;
 }
 
-function ConsentForm({ caseId, view }: { caseId: string; view: CaseView }) {
-  const { data, addDocument, reload } = view;
-  const { uploads, uploading, announcement, addFiles, retry, remove } = useUploads(caseId, addDocument, reload);
-  const documentsHref = "/cases/" + encodeURIComponent(caseId) + "/documents";
+function ConsentLoader({ caseId, view }: { caseId: string; view: CaseView }) {
+  const [state, setState] = useState<ConsentState | null>(null);
+  const [error, setError] = useState<DocumentError | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
-  // One consent file at a time: a new choice replaces an earlier failed one.
-  function choose(files: File[]) {
-    for (const upload of uploads) remove(upload.id);
-    addFiles("CONSENT", files);
+  useEffect(() => {
+    let cancelled = false;
+    loadConsent(caseId)
+      .then((next) => {
+        if (cancelled) return;
+        setState(next);
+        setError(null);
+      })
+      .catch((failure) => {
+        if (!(failure instanceof DocumentError)) throw failure;
+        if (cancelled) return;
+        if (failure.status === 401) setSignedOut();
+        else setError(failure);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [caseId, attempt]);
+
+  const reload = useCallback(() => setAttempt((current) => current + 1), []);
+  const { reload: reloadCase } = view;
+  const signed = useCallback(
+    (result: SignedConsent) => {
+      setState((current) => (current ? { ...current, signed: result } : current));
+      // The documents page and the top bar read the case's consent too.
+      reloadCase();
+    },
+    [reloadCase],
+  );
+
+  if (error && !state) {
+    return (
+      <MessageCard title="We couldn't load the consent form" text={error.message}>
+        <button type="button" onClick={reload} className="btn btn-primary">
+          Try again
+        </button>
+      </MessageCard>
+    );
   }
+  if (!state) return <CaseSkeleton />;
 
-  return (
-    <div className="rise-in mx-auto flex max-w-xl flex-col gap-6">
-      <div>
-        <p className="text-[13px] font-medium text-[var(--color-muted)]">{data.caseName}</p>
-        <h1 className="mt-1 text-2xl font-semibold tracking-[-0.02em]">Your consent</h1>
-      </div>
-
-      {data.consentUploaded && (
+  const documentsHref = "/cases/" + encodeURIComponent(caseId) + "/documents";
+  if (state.signed) return <SignedReceipt caseId={caseId} caseName={state.caseName} signed={state.signed} documentsHref={documentsHref} />;
+  if (state.uploaded) {
+    return (
+      <div className="rise-in mx-auto flex max-w-xl flex-col gap-6">
+        <PageTitle caseName={state.caseName} />
         <section className="card pop-in flex flex-col items-start gap-4 p-5">
           <div className="flex w-full items-center gap-3">
             <span aria-hidden="true" className="flex shrink-0">
@@ -38,34 +90,378 @@ function ConsentForm({ caseId, view }: { caseId: string; view: CaseView }) {
             </span>
             <div className="min-w-0">
               <h2 className="text-base font-semibold">Consent received</h2>
-              {data.consent && <p className="truncate text-[13px] text-[var(--color-muted)]">{data.consent.filename}</p>}
+              <p className="truncate text-[13px] text-[var(--color-muted)]">{state.uploaded.filename}</p>
             </div>
           </div>
           <Link href={documentsHref} className="btn btn-primary btn-lg">
             Continue to your documents
           </Link>
         </section>
-      )}
+      </div>
+    );
+  }
+  return <SignForm key={state.form.sha256} caseId={caseId} state={state} onSigned={signed} onOutdated={reload} />;
+}
 
-      {/* Placeholder wording: the legal team must replace this text before real borrowers see it. */}
-      <section className="rounded-xl bg-[var(--color-warm)] p-5 text-[15px] leading-6 text-[var(--color-ink-2)]">
-        <h2 className="font-semibold text-[var(--color-ink)]">What you are agreeing to</h2>
-        <p className="mt-2">
-          You allow OneSovereign to collect, store and use the documents you provide, and a credit report about you, to assess this mortgage application.
-        </p>
-        <p className="mt-2">You can withdraw your consent at any time by contacting your broker.</p>
+function PageTitle({ caseName }: { caseName: string }) {
+  return (
+    <div>
+      <p className="text-[13px] font-medium text-[var(--color-muted)]">{caseName}</p>
+      <h1 className="mt-1 text-2xl font-semibold tracking-[-0.02em]">Your consent</h1>
+    </div>
+  );
+}
+
+type Problem = "statements" | "name" | "signature" | "electronic";
+
+function SignForm({
+  caseId,
+  state,
+  onSigned,
+  onOutdated,
+}: {
+  caseId: string;
+  state: ConsentState;
+  onSigned: (signed: SignedConsent) => void;
+  onOutdated: () => void;
+}) {
+  const { form, accountName } = state;
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set());
+  const [name, setName] = useState("");
+  const [method, setMethod] = useState<SignatureMethod>("DRAWN");
+  const [signatureReady, setSignatureReady] = useState(false);
+  const [attempted, setAttempted] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const pad = useRef<SignaturePadHandle>(null);
+  const firstStatement = useRef<HTMLInputElement>(null);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const electronicBox = useRef<HTMLInputElement>(null);
+  const nameId = useId();
+
+  const unticked = form.statements.filter((statement) => !ticked.has(statement.id));
+  const problems: Problem[] = [];
+  if (unticked.length > 0) problems.push("statements");
+  if (!nameMatchesAccount(name, accountName)) problems.push("name");
+  if (!signatureReady) problems.push("signature");
+  if (!ticked.has(form.electronicSignature.id)) problems.push("electronic");
+  const shows = (problem: Problem) => attempted && problems.includes(problem);
+
+  // Leaving the page would lose the signature, so the browser asks first.
+  const started = ticked.size > 0 || name.length > 0 || signatureReady;
+  useEffect(() => {
+    if (!started || submitting) return;
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+    }
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [started, submitting]);
+
+  function toggle(id: string, checked: boolean) {
+    setTicked((current) => {
+      const next = new Set(current);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  function focusProblem(problem: Problem) {
+    if (problem === "statements") {
+      const first = form.statements.find((statement) => !ticked.has(statement.id));
+      const box = first ? document.getElementById("consent-" + first.id) : firstStatement.current;
+      box?.scrollIntoView({ block: "center", behavior: "smooth" });
+      box?.focus({ preventScroll: true });
+    } else if (problem === "name") {
+      nameInput.current?.focus();
+    } else if (problem === "signature") {
+      pad.current?.focus();
+    } else {
+      electronicBox.current?.focus();
+    }
+  }
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (submitting) return;
+    setAttempted(true);
+    setError(null);
+    if (problems.length > 0) {
+      focusProblem(problems[0]);
+      return;
+    }
+    const signature = await pad.current?.toPng();
+    if (!signature) {
+      setSignatureReady(false);
+      focusProblem("signature");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const result = await signConsent(caseId, form, {
+        accepted: [...form.statements.map((statement) => statement.id), form.electronicSignature.id].filter((id) => ticked.has(id)),
+        signerName: name.trim(),
+        signatureMethod: method,
+        signature,
+      });
+      onSigned(result);
+    } catch (failure) {
+      if (!(failure instanceof DocumentError)) throw failure;
+      if (failure.status === 401) {
+        setSignedOut();
+        return;
+      }
+      setError(failure.message);
+      // A newer form or a signature made elsewhere: show what the server has now.
+      if (failure.code === "form_outdated" || failure.code === "consent_already_signed") onOutdated();
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  const statementsError = "Tick each statement to agree to it.";
+  const nameError = name.trim() ? "This must match the name on your account: " + accountName + "." : "Type your full name.";
+  const signatureError = method === "DRAWN" ? "Draw your signature in the box." : "Type your full name to sign with it.";
+  const electronicError = "Tick this box to sign electronically.";
+
+  return (
+    <form onSubmit={submit} noValidate className="rise-in mx-auto flex max-w-xl flex-col gap-10">
+      <div>
+        <PageTitle caseName={state.caseName} />
+        <p className="mt-2 text-[15px] leading-6 text-[var(--color-muted)]">{form.intro}</p>
+      </div>
+
+      <fieldset
+        className="flex flex-col gap-3"
+        aria-labelledby="statements-title"
+        aria-describedby={shows("statements") ? "statements-error" : undefined}
+      >
+        <div className="flex items-baseline justify-between gap-3">
+          <h2 id="statements-title" className="text-base font-semibold">
+            What you are agreeing to
+          </h2>
+          <span className="shrink-0 text-[13px] text-[var(--color-muted)] tabular-nums" aria-live="polite">
+            {form.statements.length - unticked.length} of {form.statements.length} ticked
+          </span>
+        </div>
+        <div className="card">
+          {form.statements.map((statement, index) => (
+            <StatementRow
+              key={statement.id}
+              ref={index === 0 ? firstStatement : undefined}
+              statement={statement}
+              checked={ticked.has(statement.id)}
+              invalid={shows("statements") && !ticked.has(statement.id)}
+              disabled={submitting}
+              onChange={(checked) => toggle(statement.id, checked)}
+            />
+          ))}
+        </div>
+        {shows("statements") && <FieldError id="statements-error" message={statementsError} />}
+        <ul className="mt-1 flex flex-col gap-2 text-[13px] leading-5 text-[var(--color-muted)]">
+          {form.notes.map((note) => (
+            <li key={note}>{note}</li>
+          ))}
+        </ul>
+      </fieldset>
+
+      <section aria-labelledby="sign-title" className="flex flex-col gap-5">
+        <h2 id="sign-title" className="text-base font-semibold">
+          Sign
+        </h2>
+
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={nameId} className="text-sm font-medium">
+            Full name
+          </label>
+          <input
+            ref={nameInput}
+            id={nameId}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            autoComplete="name"
+            spellCheck={false}
+            disabled={submitting}
+            aria-invalid={shows("name") || undefined}
+            aria-describedby={nameId + "-hint"}
+            className="input"
+          />
+          {shows("name") ? (
+            <FieldError id={nameId + "-hint"} message={nameError} />
+          ) : (
+            <p id={nameId + "-hint"} className="text-[13px] text-[var(--color-muted)]">
+              As on your account: {accountName}
+            </p>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <SignaturePad
+            ref={pad}
+            name={name}
+            method={method}
+            onMethodChange={setMethod}
+            onReadyChange={setSignatureReady}
+            disabled={submitting}
+            invalid={shows("signature")}
+            describedBy="signature-hint"
+          />
+          {shows("signature") ? (
+            <FieldError id="signature-hint" message={signatureError} />
+          ) : (
+            <p id="signature-hint" className="text-[13px] text-[var(--color-muted)]">
+              {method === "DRAWN" ? "Use your mouse, finger or a stylus. Can't draw? Choose Type." : "Your typed name, in this style, is your signature."}
+            </p>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <div className="card">
+            <StatementRow
+              ref={electronicBox}
+              statement={form.electronicSignature}
+              checked={ticked.has(form.electronicSignature.id)}
+              invalid={shows("electronic")}
+              disabled={submitting}
+              onChange={(checked) => toggle(form.electronicSignature.id, checked)}
+            />
+          </div>
+          {shows("electronic") && <FieldError id="electronic-error" message={electronicError} />}
+        </div>
+
+        {error && (
+          <p role="alert" className="rounded-[10px] bg-[rgba(224,83,61,0.08)] px-4 py-3 text-sm text-[#c4321e]">
+            {error}
+          </p>
+        )}
+
+        <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-[13px] text-[var(--color-muted)]">You will get a signed copy as a PDF.</p>
+          <button type="submit" disabled={submitting} className="btn btn-primary btn-lg">
+            {submitting ? "Signing…" : "Sign consent"}
+          </button>
+        </div>
       </section>
+    </form>
+  );
+}
 
-      <section className="flex flex-col gap-3">
-        <h2 className="text-base font-semibold">{data.consentUploaded ? "Upload a new one" : "Sign and upload"}</h2>
-        <p className="text-[15px] leading-6 text-[var(--color-muted)]">
-          Sign the consent form on paper or digitally, then upload the signed page or a photo of your signature.
+function StatementRow({
+  ref,
+  statement,
+  checked,
+  invalid,
+  disabled,
+  onChange,
+}: {
+  ref?: React.Ref<HTMLInputElement>;
+  statement: ConsentStatement;
+  checked: boolean;
+  invalid: boolean;
+  disabled: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const titleId = "consent-" + statement.id + "-title";
+  const textId = "consent-" + statement.id + "-text";
+  return (
+    <label className="consent-row">
+      <input
+        ref={ref}
+        id={"consent-" + statement.id}
+        type="checkbox"
+        className="checkbox mt-[3px]"
+        checked={checked}
+        disabled={disabled}
+        aria-invalid={invalid || undefined}
+        aria-labelledby={titleId}
+        aria-describedby={textId}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span className="min-w-0">
+        <span id={titleId} className="block text-[15px] font-medium">
+          {statement.title}
+        </span>
+        <span id={textId} className="mt-1 block text-sm leading-[22px] text-[var(--color-ink-2)]">
+          {statement.text}
+        </span>
+      </span>
+    </label>
+  );
+}
+
+function FieldError({ id, message }: { id: string; message: string }) {
+  return (
+    <p id={id} role="alert" className="text-[13px] text-[#c4321e]">
+      {message}
+    </p>
+  );
+}
+
+// Canadian English ends the time in "p.m.", so the sentence using it has no full stop of its own.
+function formatSignedAt(signedAt: string) {
+  return new Date(signedAt).toLocaleString("en-CA", { dateStyle: "long", timeStyle: "short" });
+}
+
+function SignedReceipt({
+  caseId,
+  caseName,
+  signed,
+  documentsHref,
+}: {
+  caseId: string;
+  caseName: string;
+  signed: SignedConsent;
+  documentsHref: string;
+}) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  // Focus moves to the result, so a screen reader hears that signing worked.
+  useEffect(() => heading.current?.focus(), []);
+
+  return (
+    <div className="rise-in mx-auto flex max-w-xl flex-col gap-6">
+      <PageTitle caseName={caseName} />
+      <section className="card pop-in flex flex-col gap-5 p-5 sm:p-6">
+        <div className="flex items-start gap-3">
+          <span aria-hidden="true" className="mt-1 flex shrink-0">
+            <StateIcon state="done" />
+          </span>
+          <div className="min-w-0">
+            <h2 ref={heading} tabIndex={-1} className="text-base font-semibold outline-none">
+              Consent signed
+            </h2>
+            <p className="text-[15px] leading-6 text-[var(--color-muted)]">
+              Signed by {signed.signerName} on {formatSignedAt(signed.signedAt)}
+            </p>
+          </div>
+        </div>
+
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2 border-t border-[var(--color-line)] pt-4 text-[13px]">
+          <dt className="text-[var(--color-muted)]">Consent ID</dt>
+          <dd className="truncate font-mono text-[12.5px]" title={signed.consentId}>
+            {signed.consentId}
+          </dd>
+          <dt className="text-[var(--color-muted)]">Fingerprint</dt>
+          <dd className="truncate font-mono text-[12.5px]" title={signed.recordSha256}>
+            {shortFingerprint(signed.recordSha256)}
+          </dd>
+          <dt className="text-[var(--color-muted)]">Form version</dt>
+          <dd>{signed.formVersion}</dd>
+        </dl>
+        <p className="text-[13px] leading-5 text-[var(--color-muted)]">
+          Keep your copy. Its fingerprint matches the record we keep, so either side can show this consent was signed and not changed.
         </p>
-        <Dropzone title="Upload your signed consent" disabled={uploading} onFiles={choose} />
-        <UploadList documents={[]} uploads={uploads} onRetry={retry} onRemove={remove} />
-        <p aria-live="polite" className="sr-only">
-          {announcement}
-        </p>
+
+        <div className="flex flex-wrap gap-2">
+          <Link href={documentsHref} className="btn btn-primary btn-lg">
+            Continue to your documents
+          </Link>
+          <a href={consentPdfHref(caseId)} target="_blank" rel="noreferrer" className="btn btn-secondary btn-lg">
+            Download your copy
+          </a>
+        </div>
       </section>
     </div>
   );
