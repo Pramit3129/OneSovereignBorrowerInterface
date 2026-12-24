@@ -82,8 +82,10 @@ export type LeadState = {
   skipped: LeadFact[];
   assessment: Assessment | null;
   handoff: Handoff | null;
-  // The case created in the backend for this conversation, once there's enough to open one.
-  caseId: string | null;
+  // The request sent to the broker for this conversation, once there's enough to send one.
+  // (A case is only made if the broker approves it.) Leads saved before this was renamed have a
+  // caseId instead: it is dropped, and the backend hands back the same request for the conversation.
+  intakeId: string | null;
 };
 
 // What Sova remembers about the client across chats (kept in the browser, per account).
@@ -124,7 +126,7 @@ export const EMPTY_FACTS: LeadFacts = {
   notes: null,
 };
 
-export const EMPTY_LEAD: LeadState = { facts: EMPTY_FACTS, said: [], skipped: [], assessment: null, handoff: null, caseId: null };
+export const EMPTY_LEAD: LeadState = { facts: EMPTY_FACTS, said: [], skipped: [], assessment: null, handoff: null, intakeId: null };
 export const EMPTY_MEMORY: ClientMemory = { fullName: null, phone: null, email: null, referralSource: null, inquiries: [] };
 
 export const FACT_LABELS: Record<Exclude<LeadFact, "notes">, string> = {

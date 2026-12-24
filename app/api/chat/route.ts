@@ -8,7 +8,7 @@ import { type LeadState, money } from "@/lib/sova/lead";
 import type { StreamEvent, ToolName } from "@/lib/sova/protocol";
 import { TOOL_NAMES } from "@/lib/sova/protocol";
 import { LINES, type Plan, SCRIPTED_QUESTIONS, asksForPerson, isQuestion, madeUpFigure, plainAnswer, plan, settle, without } from "@/lib/sova/script";
-import { syncCase } from "@/lib/sova/case-sync";
+import { syncIntake } from "@/lib/sova/intake-sync";
 import { readToken } from "@/lib/session-cookie";
 
 /*
@@ -32,7 +32,7 @@ const RequestSchema = z.object({
     handoff: z
       .object({ route: z.enum(["specialist", "conventional"]), assignee: z.string().max(40), at: z.number(), sent: z.literal(false) })
       .nullable(),
-    caseId: z.string().uuid().nullable().default(null),
+    intakeId: z.string().uuid().nullable().default(null),
   }),
   memory: z.object({
     fullName: z.string().max(120).nullable(),
@@ -270,8 +270,8 @@ export async function POST(request: Request) {
           const said = [...new Set([...context.lead.said, ...last.say.map((line) => line.id)])];
           context.lead = { ...context.lead, said };
         }
-        // Tell the backend what the client confirmed in this run (creates the case the first time).
-        context.lead = await syncCase(token, conversationId, leadBefore, context.lead, borrower);
+        // Tell the backend what the client confirmed in this run (creates the request the first time).
+        context.lead = await syncIntake(token, conversationId, leadBefore, context.lead, borrower);
         send({ type: "state", lead: context.lead });
         // The card the model should have shown: a person was asked for, Sova couldn't answer, or
         // it stated a figure nobody gave it.
