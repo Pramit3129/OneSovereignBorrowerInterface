@@ -28,7 +28,12 @@ export type SignedConsent = {
   signedAt: string;
   timeZone: string | null;
   recordSha256: string;
+  // The last email of the signed PDF to the borrower, or null if it could not be sent.
+  copy: { sentTo: string; sentAt: string } | null;
 };
+
+// A code emailed to the account, to enter when signing.
+export type CodeState = { sentTo: string; sentAt: string; expiresAt: string; resendAt: string };
 
 export type ConsentState = {
   caseId: string;
@@ -36,6 +41,10 @@ export type ConsentState = {
   form: ConsentForm;
   // The name on the account, which the typed name must match.
   accountName: string;
+  // Where the code and the signed copy go.
+  accountEmail: string;
+  // A code already emailed that still works.
+  code: CodeState | null;
   signed: SignedConsent | null;
   // A consent uploaded as a file before the page could be signed.
   uploaded: CaseDocument | null;
@@ -47,6 +56,8 @@ export type SignInput = {
   signatureMethod: SignatureMethod;
   // PNG data URL.
   signature: string;
+  // The six digits from the email.
+  code: string;
 };
 
 function consentPath(caseId: string) {
@@ -59,6 +70,10 @@ export function consentPdfHref(caseId: string) {
 
 export function loadConsent(caseId: string): Promise<ConsentState> {
   return requestJson(consentPath(caseId));
+}
+
+export function sendConsentCode(caseId: string): Promise<CodeState> {
+  return requestJson(consentPath(caseId) + "/code", { method: "POST" });
 }
 
 export function signConsent(caseId: string, form: ConsentForm, input: SignInput): Promise<SignedConsent> {

@@ -2282,3 +2282,13 @@ body {
     transition: none;
   }
 }
+
+/* The emailed code: six digits, spaced so they read like the email shows them. */
+.code-input {
+  width: 9.5rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.24em;
+}
+.code-input::placeholder {
+  letter-spacing: 0.24em;
+}

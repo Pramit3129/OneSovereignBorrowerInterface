@@ -5,11 +5,13 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { setSignedOut } from "@/lib/auth";
 import {
+  type CodeState,
   type ConsentState,
   type ConsentStatement,
   consentPdfHref,
   loadConsent,
   nameMatchesAccount,
+  sendConsentCode,
   type SignatureMethod,
   type SignedConsent,
   shortFingerprint,
@@ -59,7 +61,8 @@ function ConsentLoader({ caseId, view }: { caseId: string; view: CaseView }) {
   const { reload: reloadCase } = view;
   const signed = useCallback(
     (result: SignedConsent) => {
-      setState((current) => (current ? { ...current, signed: result } : current));
+      // Signing used the code, so a reload must not offer it again.
+      setState((current) => (current ? { ...current, signed: result, code: null } : current));
       // The documents page and the top bar read the case's consent too.
       reloadCase();
     },
@@ -112,7 +115,29 @@ function PageTitle({ caseName }: { caseName: string }) {
   );
 }
 
-type Problem = "statements" | "name" | "signature" | "electronic";
+type Problem = "statements" | "name" | "signature" | "electronic" | "code";
+
+// Server answers about the code, shown under the code field rather than at the bottom.
+const CODE_ERRORS = new Set(["code_required", "code_expired", "code_wrong", "code_locked"]);
+// After these the code can no longer be used, so the page asks for a new one.
+const DEAD_CODE_ERRORS = new Set(["code_required", "code_expired", "code_locked"]);
+
+// Seconds until a moment, counting down once a second; 0 once it has passed.
+function useSecondsUntil(iso: string | null) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!iso) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [iso]);
+  if (!iso) return 0;
+  return Math.max(0, Math.ceil((Date.parse(iso) - now) / 1000));
+}
+
+// "12:55 p.m.": it ends in a full stop of its own, so no sentence ends with it.
+function formatTime(iso: string) {
+  return new Date(iso).toLocaleTimeString("en-CA", { hour: "numeric", minute: "2-digit" });
+}
 
 function SignForm({
   caseId,
@@ -125,8 +150,14 @@ function SignForm({
   onSigned: (signed: SignedConsent) => void;
   onOutdated: () => void;
 }) {
-  const { form, accountName } = state;
+  const { form, accountName, accountEmail } = state;
   const [ticked, setTicked] = useState<Set<string>>(() => new Set());
+  const [codeState, setCodeState] = useState<CodeState | null>(state.code);
+  const [codeDead, setCodeDead] = useState(false);
+  const [code, setCode] = useState("");
+  const [sendingCode, setSendingCode] = useState(false);
+  const [codeError, setCodeError] = useState<string | null>(null);
+  const resendIn = useSecondsUntil(codeState?.resendAt ?? null);
   const [name, setName] = useState("");
   const [method, setMethod] = useState<SignatureMethod>("DRAWN");
   const [signatureReady, setSignatureReady] = useState(false);
@@ -138,7 +169,9 @@ function SignForm({
   const firstStatement = useRef<HTMLInputElement>(null);
   const nameInput = useRef<HTMLInputElement>(null);
   const electronicBox = useRef<HTMLInputElement>(null);
+  const codeInput = useRef<HTMLInputElement>(null);
   const nameId = useId();
+  const codeId = useId();
 
   const unticked = form.statements.filter((statement) => !ticked.has(statement.id));
   const problems: Problem[] = [];
@@ -146,6 +179,7 @@ function SignForm({
   if (!nameMatchesAccount(name, accountName)) problems.push("name");
   if (!signatureReady) problems.push("signature");
   if (!ticked.has(form.electronicSignature.id)) problems.push("electronic");
+  if (!codeState || codeDead || !/^\d{6}$/.test(code)) problems.push("code");
   const shows = (problem: Problem) => attempted && problems.includes(problem);
 
   // Leaving the page would lose the signature, so the browser asks first.
@@ -178,8 +212,33 @@ function SignForm({
       nameInput.current?.focus();
     } else if (problem === "signature") {
       pad.current?.focus();
-    } else {
+    } else if (problem === "electronic") {
       electronicBox.current?.focus();
+    } else {
+      codeInput.current?.focus();
+    }
+  }
+
+  async function emailCode() {
+    if (sendingCode) return;
+    setSendingCode(true);
+    setCodeError(null);
+    try {
+      const sent = await sendConsentCode(caseId);
+      setCodeState(sent);
+      setCodeDead(false);
+      setCode("");
+      codeInput.current?.focus();
+    } catch (failure) {
+      if (!(failure instanceof DocumentError)) throw failure;
+      if (failure.status === 401) {
+        setSignedOut();
+        return;
+      }
+      setCodeError(failure.message);
+      if (failure.code === "consent_already_signed") onOutdated();
+    } finally {
+      setSendingCode(false);
     }
   }
 
@@ -188,6 +247,7 @@ function SignForm({
     if (submitting) return;
     setAttempted(true);
     setError(null);
+    setCodeError(null);
     if (problems.length > 0) {
       focusProblem(problems[0]);
       return;
@@ -206,12 +266,19 @@ function SignForm({
         signerName: name.trim(),
         signatureMethod: method,
         signature,
+        code,
       });
       onSigned(result);
     } catch (failure) {
       if (!(failure instanceof DocumentError)) throw failure;
       if (failure.status === 401) {
         setSignedOut();
+        return;
+      }
+      if (CODE_ERRORS.has(failure.code)) {
+        setCodeError(failure.message);
+        if (DEAD_CODE_ERRORS.has(failure.code)) setCodeDead(true);
+        codeInput.current?.focus();
         return;
       }
       setError(failure.message);
@@ -226,6 +293,15 @@ function SignForm({
   const nameError = name.trim() ? "This must match the name on your account: " + accountName + "." : "Type your full name.";
   const signatureError = method === "DRAWN" ? "Draw your signature in the box." : "Type your full name to sign with it.";
   const electronicError = "Tick this box to sign electronically.";
+  const codeProblem = !codeState || codeDead ? "Email yourself a code first." : "Enter the 6-digit code from the email.";
+  const codeMessage = codeError ?? (shows("code") ? codeProblem : null);
+  const sendLabel = sendingCode
+    ? "Sending…"
+    : !codeState
+      ? "Email me a code"
+      : resendIn > 0
+        ? `Send again in ${resendIn}s`
+        : "Send a new code";
 
   return (
     <form onSubmit={submit} noValidate className="rise-in mx-auto flex max-w-xl flex-col gap-10">
@@ -332,6 +408,49 @@ function SignForm({
           {shows("electronic") && <FieldError id="electronic-error" message={electronicError} />}
         </div>
 
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor={codeId} className="text-sm font-medium">
+            Code from your email
+          </label>
+          <p id={codeId + "-about"} className="text-[13px] leading-5 text-[var(--color-muted)]">
+            We email a 6-digit code to {accountEmail}. Entering it shows this signature is yours.
+          </p>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <input
+              ref={codeInput}
+              id={codeId}
+              value={code}
+              onChange={(event) => {
+                setCode(event.target.value.replace(/\D/g, "").slice(0, 6));
+                setCodeError(null);
+              }}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              placeholder="000000"
+              disabled={submitting || !codeState || codeDead}
+              aria-invalid={Boolean(codeMessage) || undefined}
+              aria-describedby={codeId + "-about " + codeId + "-hint"}
+              className="input code-input"
+            />
+            <button
+              type="button"
+              onClick={emailCode}
+              disabled={submitting || sendingCode || resendIn > 0}
+              className={codeState && !codeDead ? "btn btn-secondary" : "btn btn-primary"}
+            >
+              {sendLabel}
+            </button>
+          </div>
+          {codeMessage ? (
+            <FieldError id={codeId + "-hint"} message={codeMessage} />
+          ) : (
+            <p id={codeId + "-hint"} className="text-[13px] text-[var(--color-muted)]" aria-live="polite">
+              {codeState ? `Sent at ${formatTime(codeState.sentAt)} and good for 10 minutes. Check spam if you don't see it.` : ""}
+            </p>
+          )}
+        </div>
+
         {error && (
           <p role="alert" className="rounded-[10px] bg-[rgba(224,83,61,0.08)] px-4 py-3 text-sm text-[#c4321e]">
             {error}
@@ -339,7 +458,7 @@ function SignForm({
         )}
 
         <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-[13px] text-[var(--color-muted)]">You will get a signed copy as a PDF.</p>
+          <p className="text-[13px] text-[var(--color-muted)]">We will email you a signed copy as a PDF.</p>
           <button type="submit" disabled={submitting} className="btn btn-primary btn-lg">
             {submitting ? "Signing…" : "Sign consent"}
           </button>
@@ -449,6 +568,10 @@ function SignedReceipt({
           </dd>
           <dt className="text-[var(--color-muted)]">Form version</dt>
           <dd>{signed.formVersion}</dd>
+          <dt className="text-[var(--color-muted)]">Your copy</dt>
+          <dd className="truncate" title={signed.copy?.sentTo}>
+            {signed.copy ? "Emailed to " + signed.copy.sentTo : "Not emailed. Download it below."}
+          </dd>
         </dl>
         <p className="text-[13px] leading-5 text-[var(--color-muted)]">
           Keep your copy. Its fingerprint matches the record we keep, so either side can show this consent was signed and not changed.
