@@ -27,9 +27,25 @@ export type CaseDocument = {
   sizeBytes: number;
   uploadedBy: "BORROWER" | "BROKER";
   uploadedAt: string;
+  // Set when the file was added to one of the broker's own fields.
+  customRequestId: string | null;
 };
 
 export type DocumentRequest = { type: DocumentType; required: boolean };
+
+// An upload field the broker named. Its files are stored as OTHER.
+export type CustomRequest = { id: string; label: string; required: boolean };
+
+// One thing asked from the borrower on the documents page: a default type or a custom field.
+export type DocumentStep = {
+  // The type, or the custom field id.
+  key: string;
+  type: DocumentType;
+  customRequestId: string | null;
+  label: string;
+  description: string;
+  required: boolean;
+};
 
 export type CaseDocuments = {
   caseId: string;
@@ -37,6 +53,7 @@ export type CaseDocuments = {
   consentUploaded: boolean;
   consent: CaseDocument | null;
   requests: DocumentRequest[];
+  customRequests: CustomRequest[];
   documents: CaseDocument[];
 };
 
@@ -169,11 +186,15 @@ export async function uploadDocument(
   type: DocumentType,
   file: File,
   onProgress: (percent: number) => void,
+  customRequestId: string | null = null,
 ): Promise<CaseDocument> {
+  const details = { type, filename: file.name, mimeType: file.type, sizeBytes: file.size };
+  // The backend only takes customRequestId when there is one.
+  const body = customRequestId ? { ...details, customRequestId } : details;
   const started = await requestJson(documentsPath(caseId), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ type, filename: file.name, mimeType: file.type, sizeBytes: file.size }),
+    body: JSON.stringify(body),
   });
   await putFile(started.uploadUrl, file, onProgress);
   const completePath = documentsPath(caseId) + "/" + encodeURIComponent(started.documentId) + "/complete";

@@ -3,11 +3,11 @@
 import { useEffect, useState } from "react";
 
 import { setSignedOut } from "@/lib/auth";
-import { type CaseDocument, checkFile, DocumentError, type DocumentType, uploadDocument } from "@/lib/documents";
+import { type CaseDocument, checkFile, DocumentError, type DocumentStep, uploadDocument } from "@/lib/documents";
 
 export type Upload = {
   id: number;
-  type: DocumentType;
+  step: DocumentStep;
   file: File;
   progress: number;
   error: string | null;
@@ -48,10 +48,10 @@ export function useUploads(caseId: string, onUploaded: (document: CaseDocument) 
     setUploads((current) => current.filter((upload) => upload.id !== id));
   }
 
-  async function run(id: number, type: DocumentType, file: File) {
+  async function run(id: number, step: DocumentStep, file: File) {
     setAnnouncement("Uploading " + file.name);
     try {
-      const document = await uploadDocument(caseId, type, file, (progress) => change(id, { progress }));
+      const document = await uploadDocument(caseId, step.type, file, (progress) => change(id, { progress }), step.customRequestId);
       remove(id);
       onUploaded(document);
       setAnnouncement(file.name + " added");
@@ -64,21 +64,21 @@ export function useUploads(caseId: string, onUploaded: (document: CaseDocument) 
     }
   }
 
-  function addFiles(type: DocumentType, files: File[]) {
+  function addFiles(step: DocumentStep, files: File[]) {
     for (const file of files) {
       const id = nextId++;
       const problem = checkFile(file);
-      const upload: Upload = { id, type, file, progress: 0, error: problem, canRetry: problem === null };
+      const upload: Upload = { id, step, file, progress: 0, error: problem, canRetry: problem === null };
       setUploads((current) => [...current, upload]);
       if (problem) setAnnouncement(file.name + " failed. " + problem);
-      else void run(id, type, file);
+      else void run(id, step, file);
     }
   }
 
   // Starts again from the first step: the old upload URL may have expired.
   function retry(upload: Upload) {
     change(upload.id, { progress: 0, error: null });
-    void run(upload.id, upload.type, upload.file);
+    void run(upload.id, upload.step, upload.file);
   }
 
   return { uploads, uploading, announcement, addFiles, retry, remove };
