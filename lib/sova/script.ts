@@ -40,7 +40,24 @@ export const LINES = {
   suggestBank: "I would suggest visiting your local bank and speaking to them to see if they can help.",
   // Said with the contact card, when Sova can't answer or is asked for a person.
   cantAnswer: "That's something one of our team can answer for you directly. You can reach them here.",
+  // Not in the script: what became of a request to get updates at another email. A broker has to
+  // accept it, so none of these may say the email was changed.
+  emailChangeSent:
+    "I've sent your request to the broker for review. Emails keep going to your current address until they accept it, and this doesn't change the email you sign in with.",
+  emailChangePending:
+    "That request is already with the broker for review. Emails keep going to your current address until they accept it, and this doesn't change the email you sign in with.",
+  emailUnchanged: "Your emails already go to that address, so there's nothing to change.",
+  emailNeedAddress: "Please type the new email address you'd like your updates sent to.",
+  emailChangeFailed: "I couldn't send that request just now. Please try again.",
 } as const;
+
+export const EMAIL_CHANGE_LINES = {
+  sent: LINES.emailChangeSent,
+  already_pending: LINES.emailChangePending,
+  unchanged: LINES.emailUnchanged,
+  need_address: LINES.emailNeedAddress,
+  failed: LINES.emailChangeFailed,
+};
 
 // ---------- The interview, in the script's order ----------
 
@@ -424,6 +441,57 @@ export function asksForPerson(text: string) {
   return false;
 }
 
+// The whole email addresses in the text, in lower case. Splitting into words first means an address
+// is never found inside a longer one.
+export function emailsIn(text: string) {
+  const found: string[] = [];
+  for (const word of text.toLowerCase().split(/[\s<>()[\]{},;:"\u201c\u201d`]+/)) {
+    // Punctuation around an address belongs to the sentence.
+    const clean = word.replace(/^['\u2018*]+|[.!?'\u2019*]+$/g, "");
+    if (/^[^@]+@[^@]+\.[^@]+$/.test(clean)) found.push(clean);
+  }
+  return found;
+}
+
+// Stands in for an address while matching, so its dots don't split the sentence.
+const ADDRESS = "emailaddress";
+const EMAIL_WORD = "e-?mail(?: address| id)?";
+// Where the client wants their emails instead: an address, or another one they haven't typed yet.
+const NEW_PLACE = `(?:${ADDRESS}\\b|(?:(?:a|an|my) )?(?:different|another|new|other) ${EMAIL_WORD}\\b|somewhere else\\b|elsewhere\\b)`;
+// What we send them. Documents aren't here: "send the documents to my broker" is something else.
+const OUR_MAIL = "(?:(?:all|the|my|these|those|your|of|future|new) )*(?:updates?|e-?mails?|notifications?|messages|changes|everything|mail|it|them)";
+
+// Each is matched against one sentence, in lower case. "My email is a@b.com" matches none.
+const EMAIL_CHANGE_REQUESTS = [
+  // "Change my email", "update my notification email address"
+  new RegExp(`\\b(?:change|update|switch|replace|edit) (?:my|the) (?:(?:notification|contact|current) )?${EMAIL_WORD}\\b`),
+  // "Change where you send my updates"
+  /\bchange where (?:you|the broker) (?:send|e-?mail)/,
+  // "Send my updates to x@y.com", "I want my emails to go to a different address"
+  new RegExp(`\\b(?:send|forward|e-?mail) (?:me )?${OUR_MAIL} (?:(?:to|on|at) )?${NEW_PLACE}`),
+  new RegExp(`\\b(?:updates|e-?mails|notifications)(?: to)? (?:go|be sent|sent) (?:to |on |at )?(?:${NEW_PLACE}|(?:a )?(?:different|another|new) address\\b)`),
+  // "I want to get all the updates on a different email"
+  new RegExp(`\\b(?:get|receive|have|want) ${OUR_MAIL} (?:(?:to|on|at|in) )?${NEW_PLACE}`),
+  // "Email me at b@y.com instead", "use b@y.com instead"
+  new RegExp(`\\b(?:e-?mail me (?:at|on)|send (?:it|them) to|use) ${NEW_PLACE}.*\\binstead\\b`),
+  // "Can you use another email?"
+  new RegExp(`\\buse (?:a |my )?(?:different|another|new) ${EMAIL_WORD}\\b`),
+  // "My new email is b@y.com", "my email has changed"
+  new RegExp(`\\bmy new ${EMAIL_WORD} is\\b`),
+  new RegExp(`\\bmy ${EMAIL_WORD} (?:has )?changed\\b`),
+];
+
+// True when the client wants their updates at another email address.
+export function asksForEmailChange(text: string) {
+  let plain = text.toLowerCase().replace(/\u2019/g, "'");
+  for (const email of emailsIn(plain)) plain = plain.replace(email, ADDRESS);
+  for (const sentence of plain.split(/[.!?;\n]+/)) {
+    const clean = sentence.replace(/\s+/g, " ").trim();
+    if (EMAIL_CHANGE_REQUESTS.some((pattern) => pattern.test(clean))) return true;
+  }
+  return false;
+}
+
 // Every number in the text, however it was written: "650k", "650,000" and plain "5.2".
 function numbersIn(text: string) {
   const numbers = amountsIn(text);
@@ -462,7 +530,7 @@ export function plainAnswer(step: string, text: string): Partial<LeadFacts> | nu
     const amounts = amountsIn(reply);
     if (amounts.length === 1) return { [amount]: amounts[0] };
   }
-  // A request for a person isn't their situation.
-  if (step === "interview:situation" && !asksForPerson(reply) && reply.split(/\s+/).length >= 3) return { situation: reply.slice(0, 500) };
+  // A request for a person, or for updates at another email, isn't their situation.
+  if (step === "interview:situation" && !asksForPerson(reply) && !asksForEmailChange(reply) && reply.split(/\s+/).length >= 3) return { situation: reply.slice(0, 500) };
   return null;
 }

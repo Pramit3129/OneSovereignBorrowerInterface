@@ -41,8 +41,10 @@ export type ConsentState = {
   form: ConsentForm;
   // The name on the account, which the typed name must match.
   accountName: string;
-  // Where the code and the signed copy go.
+  // The email the borrower signs in with.
   accountEmail: string;
+  // Where the code is sent: their notification email, which may differ from the sign-in one.
+  codeEmail: string;
   // A code already emailed that still works.
   code: CodeState | null;
   signed: SignedConsent | null;

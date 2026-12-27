@@ -7,7 +7,7 @@ import { PRICES, SOVA_MODEL, costOf } from "@/lib/sova/model";
 import { type LeadState, money } from "@/lib/sova/lead";
 import type { StreamEvent, ToolName } from "@/lib/sova/protocol";
 import { TOOL_NAMES } from "@/lib/sova/protocol";
-import { LINES, type Plan, SCRIPTED_QUESTIONS, asksForPerson, isQuestion, madeUpFigure, plainAnswer, plan, settle, without } from "@/lib/sova/script";
+import { EMAIL_CHANGE_LINES, LINES, type Plan, SCRIPTED_QUESTIONS, asksForEmailChange, asksForPerson, emailsIn, isQuestion, madeUpFigure, plainAnswer, plan, settle, without } from "@/lib/sova/script";
 import { syncIntake } from "@/lib/sova/intake-sync";
 import { readToken } from "@/lib/session-cookie";
 
@@ -170,7 +170,12 @@ export async function POST(request: Request) {
   const leadBefore = lead;
   // A plain answer to the question just asked is recorded by code, before the model runs.
   const latestUserText = messages[messages.length - 1].content;
-  const quick = plainAnswer(plan(lead, memory, borrower).step, latestUserText);
+  // Sova's last message asked for the new email address, and this one gives it.
+  const lastReply = messages.findLast((message) => message.role === "assistant")?.content ?? "";
+  const answersNeedAddress = loose(lastReply).includes(loose(LINES.emailNeedAddress)) && emailsIn(latestUserText).length > 0;
+  const emailChangeMessage = answersNeedAddress || asksForEmailChange(latestUserText);
+  // Such a message answers no interview question, and digits in an address aren't an amount.
+  const quick = emailChangeMessage ? null : plainAnswer(plan(lead, memory, borrower).step, latestUserText);
   const prefilled = quick ? (Object.keys(quick) as (keyof typeof quick)[]).filter((fact) => lead.facts[fact] === null && !lead.skipped.includes(fact)) : [];
   if (quick && prefilled.length) {
     lead = settle({ ...lead, facts: { ...lead.facts, ...Object.fromEntries(prefilled.map((fact) => [fact, quick[fact]])) } }).state;
@@ -180,7 +185,7 @@ export async function POST(request: Request) {
   const model = process.env.NODE_ENV === "development" && asked && asked in PRICES ? asked : SOVA_MODEL;
   const started = Date.now();
   const input: AgentInputItem[] = messages.filter((message) => message.content.trim()).map((message) => (message.role === "user" ? user(message.content) : assistant(message.content)));
-  const context: SovaContext = { lead, memory, account: borrower, lastPlan: null, latestUserText, plainReply: quick !== null && !("situation" in quick) };
+  const context: SovaContext = { lead, memory, account: borrower, lastPlan: null, latestUserText, plainReply: quick !== null && !("situation" in quick), token, emailChangeMessage, answersNeedAddress, emailChange: null };
 
   // Stop the model as soon as the reader goes away (the client pressed stop, or left).
   const abort = new AbortController();
@@ -255,6 +260,9 @@ export async function POST(request: Request) {
           const missing = last.say.filter((line) => !context.lead.said.includes(line.id)).map((line) => line.text);
           const heard = loose(spoken.slice(0, spoken.length - segment.length) + reply);
           if (asked && !heard.includes(loose(asked))) missing.push(asked);
+          // What happened to their email request comes first.
+          const emailLine = context.emailChange ? EMAIL_CHANGE_LINES[context.emailChange.status] : null;
+          if (emailLine && !loose(spoken).includes(loose(emailLine))) missing.unshift(emailLine);
           patched = missing.length + (stale ? 1 : 0);
           finalReply = [spoken.slice(0, spoken.length - segment.length), reply, ...missing].filter(Boolean).join("\n\n");
           if (stale) {
@@ -274,8 +282,8 @@ export async function POST(request: Request) {
         context.lead = await syncIntake(token, conversationId, leadBefore, context.lead, borrower);
         send({ type: "state", lead: context.lead });
         // The card the model should have shown: a person was asked for, Sova couldn't answer, or
-        // it stated a figure nobody gave it.
-        if (!contactShown) {
+        // it stated a figure nobody gave it. Not for an email change, which the broker handles.
+        if (!contactShown && !context.emailChange && !emailChangeMessage) {
           const heard = loose(finalReply);
           let needed = asksForPerson(latestUserText) || heard.includes(loose(LINES.cantAnswer)) || heard.includes(loose(LINES.ratesAndFees));
           const clientTexts = messages.filter((message) => message.role === "user").map((message) => message.content);

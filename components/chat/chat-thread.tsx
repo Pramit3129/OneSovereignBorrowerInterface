@@ -196,6 +196,7 @@ function AssistantMessage({
 const WORKING_LABEL: Record<ToolName, string> = {
   save_lead_details: "Noting that down",
   show_contact: "Finding someone who can help",
+  request_email_change: "Sending your request",
 };
 
 function ToolView({ part }: { part: ToolPart }) {
@@ -211,6 +212,17 @@ function ToolView({ part }: { part: ToolPart }) {
   }
   // The card is drawn once, at the end of the message.
   if (part.name === "show_contact") return null;
+  if (part.name === "request_email_change") {
+    const { status, newEmail } = part.output;
+    // Sova's reply explains the other outcomes: nothing was requested.
+    if (status !== "sent" && status !== "already_pending") return null;
+    return (
+      <p className="noted rise-in">
+        <StateIcon state="done" small />
+        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">Email change requested: {newEmail}, waiting for your broker</span>
+      </p>
+    );
+  }
   const output = part.output;
   return (
     <>
