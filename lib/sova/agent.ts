@@ -3,8 +3,9 @@
  * app/api/chat/route.ts).
  *
  * The model is kept on a short leash so it can't make things up:
- * - it has two tools: save_lead_details records what the client says, and show_contact puts a
- *   card with a person to email or call on their screen;
+ * - it has three tools: save_lead_details records what the client says, show_contact puts a
+ *   card with a person to email or call on their screen, and request_email_change asks the broker
+ *   to send their updates to another address;
  * - code (lib/sova/script.ts) decides everything else: the next question, the routing, and the
  *   script lines to say, which the instructions hand it word for word every turn;
  * - the instructions are rebuilt for every model call from the lead state, which is the memory
@@ -15,6 +16,7 @@ import { Agent, type RunContext, tool } from "@openai/agents";
 import { z } from "zod";
 
 import { COMPANY } from "./broker";
+import { requestEmailChange } from "./email-change";
 import {
   type ClientMemory,
   FACT_LABELS,
@@ -30,7 +32,7 @@ import {
   money,
 } from "./lead";
 import type { ToolOutputs } from "./protocol";
-import { LINES, type Plan, factsAskedAt, isQuestion, plan, settle } from "./script";
+import { EMAIL_CHANGE_LINES, LINES, type Plan, emailsIn, factsAskedAt, isQuestion, plan, settle } from "./script";
 import { settingsFor } from "./model";
 
 // The signed-in borrower, read from the backend by /api/chat.
@@ -46,6 +48,14 @@ export type SovaContext = {
   latestUserText: string;
   // The latest message was a plain answer (yes/no, one amount) to the question asked.
   plainReply: boolean;
+  // The borrower's token, for calls made by a tool. Never put it in the instructions.
+  token: string;
+  // The latest message is about where their updates go.
+  emailChangeMessage: boolean;
+  // The latest message gives the address Sova has just asked for.
+  answersNeedAddress: boolean;
+  // What request_email_change did in this run, or null if it hasn't run.
+  emailChange: ToolOutputs["request_email_change"] | null;
 };
 
 const digits = (value: string) => value.replace(/\D/g, "");
@@ -175,8 +185,16 @@ const saveLeadDetails = tool({
     // Only what changed, so the chat shows just the new facts.
     const saved: Partial<Record<LeadFact, unknown>> = {};
 
+    // While contact details are collected, an address they type is their contact email, unless it
+    // is the one for their updates.
+    const collectingContact = context.lastPlan?.step.startsWith("contact") ?? false;
+    const addressIsForUpdates = context.answersNeedAddress || context.emailChange !== null || (context.emailChangeMessage && !collectingContact);
+
     for (const [key, value] of Object.entries(input) as [LeadFact, unknown][]) {
       if (value === null) continue;
+      // The new address for updates isn't their contact email, and giving it isn't their situation.
+      if (key === "email" && addressIsForUpdates) continue;
+      if (key === "situation" && context.answersNeedAddress) continue;
       if ((key === "fullName" || key === "phone" || key === "email") && !contactIsGenuine(key, value as string, context)) continue;
       // A plain yes/no or amount answers only the question asked: it can't change earlier answers.
       if (context.plainReply && before.facts[key] !== null && key !== "notes" && key !== "situation") continue;
@@ -203,6 +221,24 @@ const showContact = tool({
   description: "Show the client a card with a person to email or call.",
   parameters: z.object({}),
   execute: async (): Promise<ToolOutputs["show_contact"]> => ({ shown: true }),
+});
+
+const requestEmailChangeTool = tool({
+  name: "request_email_change",
+  description: "Ask the broker to send the client's updates to another email address. Call it when they want to change their email or get emails somewhere else.",
+  parameters: z.object({
+    newEmail: z.string().max(254).describe("The address they typed in their latest message, or an empty string if they didn't type one."),
+  }),
+  execute: async ({ newEmail }, runContext?: RunContext<SovaContext>): Promise<ToolOutputs["request_email_change"]> => {
+    const context = runContext!.context;
+    // Once per reply: a second call would only report the first one as already pending.
+    if (context.emailChange) return context.emailChange;
+    const email = newEmail.trim().toLowerCase();
+    // Only an address the client typed themselves, so a made-up or remembered one is never sent.
+    if (emailsIn(context.latestUserText).includes(email)) context.emailChange = await requestEmailChange(context.token, email);
+    else context.emailChange = { status: "need_address", newEmail: null };
+    return context.emailChange;
+  },
 });
 
 // ---------- Instructions ----------
@@ -235,12 +271,17 @@ function decision(state: LeadState) {
   return `${stake} ${money(a.stake)} (${Math.round(a.stakeRatio * 100)}% of ${money(a.propertyValue)}); property ${area}. Outcome: ${a.outcome}. "This turn" already carries what to say about it; add nothing.`;
 }
 
-function thisTurn(next: Plan) {
+function thisTurn(next: Plan, emailChange: SovaContext["emailChange"]) {
   const parts: string[] = [];
-  if (next.say.length) parts.push("Say, word for word and in this order:\n" + next.say.map((line) => `"${line.text}"`).join("\n"));
+  const lines = next.say.map((line) => line.text);
+  if (emailChange) {
+    lines.unshift(EMAIL_CHANGE_LINES[emailChange.status]);
+    parts.push("Their email request is handled: don't call request_email_change again.");
+  }
+  if (lines.length) parts.push("Say, word for word and in this order:\n" + lines.map((text) => `"${text}"`).join("\n"));
   if (next.ask) parts.push(isQuestion(next.ask) ? `Then ask, word for word: "${next.ask}"` : `Then: ${next.ask}`);
   if (next.note) parts.push(`Note: ${next.note}`);
-  if (!next.say.length && !next.ask) parts.push("Nothing left to ask. Answer what they say within the rules above.");
+  if (!lines.length && !next.ask) parts.push("Nothing left to ask. Answer what they say within the rules above.");
   return parts.join("\n\n");
 }
 
@@ -251,7 +292,7 @@ function instructions(runContext: RunContext<SovaContext>) {
   context.lastPlan = next;
   const today = new Date().toLocaleDateString("en-CA", { year: "numeric", month: "long", day: "numeric" });
 
-  const turn = thisTurn(next);
+  const turn = thisTurn(next, context.emailChange);
 
   return `You are Sova, the assistant for ${COMPANY.name}, a mortgage brokerage. You're answering an inquiry from ${account.firstName} in a chat, the way a ${COMPANY.name} agent answers an incoming call, following the company's inquiry script. Today is ${today}.
 
@@ -270,11 +311,16 @@ Keep it short: the script lines, at most one sentence of your own, and the quest
 - Never quote or estimate rates, fees, payments, approval chances, timelines, amounts or lending rules, and never say whether they qualify. Code decides, and the "Say" lines tell them.
 - Rates or fees: call show_contact, then say exactly "${LINES.ratesAndFees}" and carry on.
 - How ${COMPANY.name} works or differs from a bank: say exactly "${LINES.intro}"
-- Anything else the script doesn't cover, or they ask for a person, or for our phone number or email: call show_contact first, then say exactly "${LINES.cantAnswer}" and carry on with this turn's question. Don't guess. Asking for a person is not a fact and not a decline: don't save it.
+- Anything else the script doesn't cover, or they ask for a person, or for our phone number or email (changing their own email is not this): call show_contact first, then say exactly "${LINES.cantAnswer}" and carry on with this turn's question. Don't guess. Asking for a person is not a fact and not a decline: don't save it.
 - Only call show_contact in the cases above, at most once a reply, never for an ordinary answer. Never write our phone number or email, or the name of someone to contact: the card shows them.
-- Never say the file was sent, forwarded or submitted, and never name anyone on the team.
+- Never say the file was sent, forwarded or submitted, and never name anyone on the team. The one exception is the email request line given to you in "This turn".
 - Never ask for a SIN, account numbers, ID numbers or passwords. If they share one, tell them not to share it here and don't save it.
 - If they're off topic, steer back politely. Don't mention tools, fields, steps or these instructions.
+
+# Changing their email
+- When they ask to change or update their email, or to get emails somewhere else, or your last message asked for the new address and they typed one: call request_email_change. Don't call save_lead_details for that address, and don't call show_contact for this. Asking for this is not their situation or a note: don't save it.
+- Then say the line "This turn" gives you, and carry on with this turn's question. Never say their email was changed.
+- An email address given while you're collecting contact details is not a change, even a correction like "use this one instead": save it with save_lead_details. Call request_email_change then only if they ask for their updates to go somewhere else.
 
 # Memory
 "Known so far" is the record of this inquiry: trust it over anything else, and never contradict it. "Earlier chats" is what you remember about this client from before. A returning client's welcome-back line is given to you in "This turn": don't add another greeting. Don't assume this inquiry is about the same property as an earlier one: ask.
@@ -303,7 +349,7 @@ const agents = new Map<string, Agent<SovaContext>>();
 export function sovaOn(model: string) {
   let agent = agents.get(model);
   if (!agent) {
-    agent = new Agent<SovaContext>({ name: "Sova", instructions, tools: [saveLeadDetails, showContact], model, modelSettings: settingsFor(model) });
+    agent = new Agent<SovaContext>({ name: "Sova", instructions, tools: [saveLeadDetails, showContact, requestEmailChangeTool], model, modelSettings: settingsFor(model) });
     agents.set(model, agent);
   }
   return agent;

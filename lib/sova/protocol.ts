@@ -19,7 +19,7 @@ export type ChatRequest = {
   conversationId: string;
 };
 
-export const TOOL_NAMES = ["save_lead_details", "show_contact"] as const;
+export const TOOL_NAMES = ["save_lead_details", "show_contact", "request_email_change"] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
 // What each tool returns, which is also what its card renders.
@@ -36,6 +36,8 @@ export type ToolOutputs = {
   };
   // The card reads CONTACT itself, so the model never sees the details.
   show_contact: { shown: true };
+  // newEmail is null when there was no address to send (need_address).
+  request_email_change: { status: "sent" | "already_pending" | "unchanged" | "need_address" | "failed"; newEmail: string | null };
 };
 
 export type StreamEvent =

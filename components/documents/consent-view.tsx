@@ -150,7 +150,7 @@ function SignForm({
   onSigned: (signed: SignedConsent) => void;
   onOutdated: () => void;
 }) {
-  const { form, accountName, accountEmail } = state;
+  const { form, accountName, codeEmail } = state;
   const [ticked, setTicked] = useState<Set<string>>(() => new Set());
   const [codeState, setCodeState] = useState<CodeState | null>(state.code);
   const [codeDead, setCodeDead] = useState(false);
@@ -413,7 +413,7 @@ function SignForm({
             Code from your email
           </label>
           <p id={codeId + "-about"} className="text-[13px] leading-5 text-[var(--color-muted)]">
-            We email a 6-digit code to {accountEmail}. Entering it shows this signature is yours.
+            We email a 6-digit code to {codeEmail}. Entering it shows this signature is yours.
           </p>
           <div className="mt-1 flex flex-wrap items-center gap-2">
             <input
